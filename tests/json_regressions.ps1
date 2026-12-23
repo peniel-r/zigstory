@@ -25,9 +25,10 @@ if ($parseErrors.Count -gt 0) { throw ($parseErrors | Out-String) }
 $recordFunctions = $ast.FindAll({
     param($node)
     $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
-    $node.Name -in @('Global:ZigstoryRecordCommand', 'Global:Get-ZigstoryRecordingDirectory')
+    $node.Name -in @('Global:ZigstoryRecordCommand', 'Global:Get-ZigstoryRecordingDirectory',
+        'Global:Protect-ZigstoryCommand', 'Global:Get-ZigstoryRedactionRules', 'Global:Find-ZigstorySecret', 'Global:Get-ZigstorySecretValue')
 }, $true)
-if ($recordFunctions.Count -ne 2) { throw 'Recording helpers not found' }
+if ($recordFunctions.Count -ne 6) { throw 'Recording helpers not found' }
 foreach ($function in $recordFunctions) { Invoke-Expression $function.Extent.Text }
 $Global:ZigstorySessionId = [Guid]::NewGuid().ToString()
 

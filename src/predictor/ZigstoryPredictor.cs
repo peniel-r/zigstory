@@ -28,10 +28,11 @@ public class ZigstoryPredictor : ICommandPredictor, IDisposable
     // LRU cache: max 100 entries for prediction results
     private readonly LruCache<string, List<string>> _resultCache = new(100);
     
+    // Redacted commands cannot run as stored, so they are never suggested.
     private const string PredictionQuery = @"
         SELECT DISTINCT cmd 
         FROM history 
-        WHERE cmd LIKE @pattern ESCAPE '\'
+        WHERE cmd LIKE @pattern ESCAPE '\' AND instr(cmd,'<REDACTED>')=0
         ORDER BY rank DESC, timestamp DESC 
         LIMIT 5";
     // Moderately selective prefixes (e.g. 400 matching history rows) can be very
@@ -43,15 +44,15 @@ public class ZigstoryPredictor : ICommandPredictor, IDisposable
             SELECT 1 FROM history WHERE cmd LIKE @pattern ESCAPE '\' LIMIT @limit)";
     private const string RankedPredictionQuery = @"
         SELECT DISTINCT cmd FROM history
-        WHERE cmd LIKE (@pattern || '') ESCAPE '\'
+        WHERE cmd LIKE (@pattern || '') ESCAPE '\' AND instr(cmd,'<REDACTED>')=0
         ORDER BY rank DESC, timestamp DESC LIMIT 5";
     private const string CatalogCandidateCountQuery = @"
         SELECT COUNT(*) FROM (SELECT 1 FROM commands WHERE cmd LIKE @pattern ESCAPE '\' LIMIT @limit)";
     private const string CatalogPredictionQuery = @"
-        SELECT cmd FROM commands WHERE cmd LIKE @pattern ESCAPE '\'
+        SELECT cmd FROM commands WHERE cmd LIKE @pattern ESCAPE '\' AND instr(cmd,'<REDACTED>')=0
         ORDER BY score_key DESC,last_used DESC,latest_history_id DESC LIMIT 5";
     private const string CatalogRankedQuery = @"
-        SELECT cmd FROM commands WHERE cmd LIKE (@pattern || '') ESCAPE '\'
+        SELECT cmd FROM commands WHERE cmd LIKE (@pattern || '') ESCAPE '\' AND instr(cmd,'<REDACTED>')=0
         ORDER BY score_key DESC,last_used DESC,latest_history_id DESC LIMIT 5";
     // Prefer commands used in the current directory, then in its repository, then
     // everything else; each group keeps score order. Broad prefixes consider only
@@ -64,9 +65,9 @@ public class ZigstoryPredictor : ICommandPredictor, IDisposable
                 AND l.directory_id IN (SELECT value FROM json_each(@repository))) THEN 1
             ELSE 2 END,score_key DESC,last_used DESC,latest_history_id DESC LIMIT 5";
     private const string ContextPredictionQuery = @"
-        SELECT cmd FROM commands c WHERE cmd LIKE @pattern ESCAPE '\'" + ContextTiers;
+        SELECT cmd FROM commands c WHERE cmd LIKE @pattern ESCAPE '\' AND instr(cmd,'<REDACTED>')=0" + ContextTiers;
     private const string ContextRankedQuery = @"
-        SELECT cmd FROM (SELECT * FROM commands WHERE cmd LIKE (@pattern || '') ESCAPE '\'
+        SELECT cmd FROM (SELECT * FROM commands WHERE cmd LIKE (@pattern || '') ESCAPE '\' AND instr(cmd,'<REDACTED>')=0
             ORDER BY score_key DESC,last_used DESC,latest_history_id DESC LIMIT @limit) c" + ContextTiers;
     private static readonly string PathCollation = OperatingSystem.IsWindows() ? "NOCASE" : "BINARY";
     private static readonly string DirectoryQuery =

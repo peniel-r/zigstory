@@ -600,3 +600,15 @@ current branch changes on November 6. No merge was requested.
   unless `--yes`), repairing only the affected summaries in one transaction.
 - [x] Repository, status, time, session and host filters.
 - [x] Prefer the current directory and repository in predictions.
+
+## Secret redaction (December 23, 2026)
+
+- [x] Redact recognizable secrets in `record.Writer`, which every writer uses, and
+  in the shell hook before its pending payload is written.
+- [x] Keep the Zig and PowerShell rules equal with shared cases
+  (`src/redaction_cases.json`); keep variable references and placeholders.
+- [x] Never suggest redacted commands; keep PSReadLine re-imports idempotent, also
+  for originals stored before redaction existed.
+- [x] Add an off switch and custom token prefixes.
+
+Existing rows are not rewritten; see FUTURE.md.

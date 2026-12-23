@@ -201,8 +201,130 @@ function Global:Retry-ZigstoryPendingRecordings {
     }
 }
 
+function Global:Get-ZigstoryRedactionRules {
+    $prefixes = "$env:ZIGSTORY_REDACT_PREFIXES"
+    $cached = Get-Variable -Name ZigstoryRedactionRules -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    if ($null -ne $cached -and $cached.Prefixes -ceq $prefixes) { return $cached }
+    $custom = @(foreach ($item in $prefixes.Split(';')) {
+        $prefix = $item.Trim(" `t".ToCharArray())
+        if ($prefix -cmatch '\A[A-Za-z0-9_-]{3,}\z') { '|(?<v>' + [regex]::Escape($prefix) + '[A-Za-z0-9_-]{8,})' }
+    }) -join ''
+    $patterns = @{
+        PrivateKey = '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?<v>[\s\S]*?)(?=-----END|\z)'
+        UrlPassword = '://[^ \t\r\n/?#''"@:]*:(?<v>[^ \t\r\n/?#''"]+)@'
+        Name = '(?i)(?<![a-z0-9_-])(?:[a-z0-9_-]*?(?:password|passwd|pwd|passphrase|secret|token|(?:api|access|account)[_-]?key|authorization)|(?<=[?&])sig)(?![a-z0-9_-])'
+        Assignment = '\G(?:[\\`]["'']|["'']{0,2})[ \t\r\n]*(?<op>[:=])(?<space>[ \t\r\n]*)'
+        Blank = '\G(?:[ \t]|[\\`]\r?\n)+'
+        EscapedValue = '\G[\\`](?<q>["''])(?<v>(?:(?!\k<q>)[^\\`])*)'
+        DoubledValue = '\G(?<q>["''])\k<q>(?=[^ \t\r\n"'',;&|)}\]:])(?<v>(?:(?!\k<q>)[\s\S])*)'
+        QuotedValue = '\G(?:"(?<v>(?:[^"`\\]|[`\\][\s\S]|"")*)|''(?<v>(?:[^'']|'''')*))'
+        BareValue = '\G(?<v>[^ \t\r\n''"`;&|]+)'
+        Scheme = '(?i)\G(?:bearer|basic|token|apikey)[ \t]+'
+        SecureString = '(?i)ConvertTo-SecureString(?=[ \t])(?:[ \t]+-[a-z]+)*[ \t]*(?=["''])'
+        CurlUser = '(?<![^ \t\r\n])(?:-[uU](?:[ \t]+|(?=["'']))|--(?:proxy-)?user[ \t=]+)(?:(?<q>["''])[^ \t\r\n''":]*:(?<v>(?:(?!\k<q>)[\s\S])+)|[^ \t\r\n''":]*:(?<v>[^ \t\r\n''"`;&|]+))'
+        Format = '(?<![A-Za-z0-9])(?:(?i:bearer)[ \t]+(?=[A-Za-z0-9_.~+/=-]*[0-9])(?<v>[A-Za-z0-9_.~+/=-]{16,})' +
+            '|(?<v>(?:gh[pousr]_|github_pat_|AIza|npm_|hf_|pypi-|dop_v1_)[A-Za-z0-9_-]{30,})' +
+            '|(?<v>glpat-[A-Za-z0-9_-]{20,})|(?<v>sk-(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,})' +
+            '|(?<v>(?:xox[abprs]|xapp)-[A-Za-z0-9_-]{10,})|(?<v>(?:AKIA|ASIA|sk_live_|sk_test_|rk_live_)[A-Za-z0-9_-]{16,})' +
+            '|(?<v>SG\.[A-Za-z0-9_.-]{30,})|(?<v>eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]{8,})' + $custom + ')'
+        Placeholder = '\A<[A-Za-z0-9_ .-]*>[,)}\]]*\z'
+        Reference = '\A(?:<[A-Za-z0-9_ .-]*>[,)}\]]*|\$\([\s\S]*|\$[A-Za-z0-9_:{}.\[\],)]+|%[A-Za-z0-9_]+%)\z'
+    }
+    $rules = @{ Prefixes = $prefixes }
+    foreach ($name in $patterns.Keys) {
+        # A timeout throws, so a command that cannot be checked is not recorded.
+        $rules[$name] = [regex]::new($patterns[$name], [Text.RegularExpressions.RegexOptions]::CultureInvariant, [TimeSpan]::FromSeconds(1))
+    }
+    $Global:ZigstoryRedactionRules = $rules
+    return $rules
+}
+
+function Global:Get-ZigstorySecretValue($Rules, [string]$Text, [int]$At, [bool]$LiteralOnly, [bool]$Authorization) {
+    # Returns the start, end and whether to keep the value (it only names a secret).
+    if ($At -ge $Text.Length) { return }
+    foreach ($kind in 'EscapedValue', 'DoubledValue', 'QuotedValue') {
+        $match = $Rules[$kind].Match($Text, $At)
+        if ($match.Success) { break }
+    }
+    if ($match.Success) {
+        $value = $match.Groups['v']
+        $start = $value.Index
+        if ($Authorization) { $start += $Rules.Scheme.Match($value.Value).Length }
+    } else {
+        if ($LiteralOnly -or '(:='.Contains($Text[$At])) { return }
+        $start = $At
+        if ($Authorization) { $start += $Rules.Scheme.Match($Text, $At).Length }
+        $value = $Rules.BareValue.Match($Text, $start)
+        if (-not $value.Success) { return }
+    }
+    $end = $value.Index + $value.Length
+    if ($end -eq $start) { return }
+    # Single-quoted text is literal, so '$value' is not a variable reference.
+    $rule = if ($Text[$At] -eq "'") { 'Placeholder' } else { 'Reference' }
+    return $start, $end, $Rules[$rule].IsMatch($Text.Substring($start, $end - $start))
+}
+
+function Global:Find-ZigstorySecret($Rules, [string]$Rule, [string]$Text, [int]$From) {
+    $next = $From
+    while (($match = $Rules[$Rule].Match($Text, $next)).Success) {
+        $next = $match.Index + $match.Length
+        $found = $null
+        if ($Rule -eq 'SecureString') {
+            $found = Get-ZigstorySecretValue $Rules $Text $next $true $false
+        } elseif ($Rule -eq 'Name') {
+            $assignment = $Rules.Assignment.Match($Text, $next)
+            if ($assignment.Success) {
+                # `$name = word` runs a command, and `name = word` is code as well;
+                # literals there are quoted.
+                $literalOnly = ($match.Index -gt 0 -and $Text[$match.Index - 1] -eq '$') -or
+                    ($assignment.Groups['op'].Value -eq '=' -and $assignment.Groups['space'].Length -gt 0)
+                $authorization = $match.Value.EndsWith('authorization', [StringComparison]::OrdinalIgnoreCase)
+                $found = Get-ZigstorySecretValue $Rules $Text ($next + $assignment.Length) $literalOnly $authorization
+            } elseif ($match.Value[0] -eq '-') {
+                $blank = $Rules.Blank.Match($Text, $next)
+                $at = $next + $blank.Length
+                if ($blank.Success -and $at -lt $Text.Length -and $Text[$at] -ne '-') {
+                    $found = Get-ZigstorySecretValue $Rules $Text $at $false $false
+                }
+            }
+        } else {
+            $value = $match.Groups['v']
+            $keep = if ($Rule -eq 'Format') { $false }
+                elseif ($match.Groups['q'].Value -eq "'") { $Rules.Placeholder.IsMatch($value.Value) }
+                else { $Rules.Reference.IsMatch($value.Value) }
+            $found = $value.Index, ($value.Index + $value.Length), $keep
+        }
+        if ($null -ne $found) { return $found }
+    }
+}
+
+function Global:Protect-ZigstoryCommand([string]$Command) {
+    # Replaces recognizable secrets. src/redact.zig implements the same rules for
+    # the other writers; change both and src/redaction_cases.json together.
+    if ($env:ZIGSTORY_REDACTION -eq 'Off') { return $Command }
+    $rules = Get-ZigstoryRedactionRules
+    foreach ($rule in 'PrivateKey', 'UrlPassword', 'Name', 'SecureString', 'CurlUser', 'Format') {
+        if ($rule -eq 'CurlUser' -and -not $Command.Contains('curl', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $result = $null
+        $copied = 0
+        $position = 0
+        while ($null -ne ($found = Find-ZigstorySecret $rules $rule $Command $position)) {
+            $position = $found[0]
+            # Kept values may still contain a nested secret, so continue inside them.
+            if ($found[2]) { continue }
+            if ($null -eq $result) { $result = [Text.StringBuilder]::new() }
+            $null = $result.Append($Command, $copied, $found[0] - $copied).Append('<REDACTED>')
+            $copied = $position = $found[1]
+        }
+        if ($null -ne $result) { $Command = $result.Append($Command, $copied, $Command.Length - $copied).ToString() }
+    }
+    return $Command
+}
+
 function Global:ZigstoryRecordCommand($cmd, $cwd, $exitCode, $duration,
     [long]$timestamp = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) {
+    # Redact first: the payload below stays on disk if the import fails.
+    $cmd = Protect-ZigstoryCommand $cmd
     $directory = Get-ZigstoryRecordingDirectory
     [IO.Directory]::CreateDirectory($directory) | Out-Null
     $eventId = [Guid]::NewGuid().ToString()

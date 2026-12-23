@@ -302,3 +302,10 @@ worker and verifies submission has already returned, the exit drain sees it, and
 request-time environment/arguments survive later changes. Worker failure tests
 check privacy and durable diagnostics; the existing recording suite continues to
 exercise the recording-only fallback with no helper DLL loaded.
+
+## Secret redaction
+
+`pwsh -NoProfile -File tests\redaction_regressions.ps1` checks the shell hook
+against the cases shared with `src\redact.zig`, and searches payloads, diagnostics
+and database files for leaked secrets in an isolated home. Samples in
+`src\redaction_cases.json` are split with `{+}` so secret scanners ignore them.

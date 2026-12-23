@@ -251,6 +251,8 @@ pub const existing_count_sql = "SELECT COALESCE((SELECT frequency FROM commands 
 /// are reconciled per command: when history already holds N rows for a command,
 /// whether from an earlier import or from live recording, the first N occurrences
 /// in the file are treated as present. Re-importing is therefore idempotent.
+/// Commands are compared as they are stored, with secrets redacted; originals
+/// stored before redaction existed also count as present.
 pub fn importHistoryFile(
     db: *sqlite.Db,
     path: []const u8,
@@ -284,6 +286,14 @@ pub fn importHistoryFile(
     var already_stored: std.StringHashMapUnmanaged(usize) = .empty;
     defer already_stored.deinit(allocator);
 
+    // Redacted text for each original, so originals stored earlier count only once.
+    var redactions: std.StringHashMapUnmanaged([]u8) = .empty;
+    defer {
+        var values = redactions.valueIterator();
+        while (values.next()) |text| allocator.free(text.*);
+        redactions.deinit(allocator);
+    }
+
     // Generate a single session ID for all imported commands
     const session_id = "imported-session";
 
@@ -302,14 +312,27 @@ pub fn importHistoryFile(
     const now = std.Io.Timestamp.now(io, .real).toSeconds();
 
     for (entries, 0..) |entry, index| {
-        const stored = try already_stored.getOrPut(allocator, entry.cmd);
-        if (!stored.found_existing) stored.value_ptr.* = try countStored(&existing_stmt, entry.cmd);
+        var cmd = entry.cmd;
+        var originals: usize = 0;
+        if (redactions.get(entry.cmd)) |text| {
+            cmd = text;
+        } else if (try zigstory.redact.redact(allocator, entry.cmd, writer.redaction)) |text| {
+            redactions.put(allocator, entry.cmd, text) catch |err| {
+                allocator.free(text);
+                return err;
+            };
+            cmd = text;
+            originals = try countStored(&existing_stmt, entry.cmd);
+        }
+        const stored = try already_stored.getOrPut(allocator, cmd);
+        if (!stored.found_existing) stored.value_ptr.* = try countStored(&existing_stmt, cmd);
+        stored.value_ptr.* += originals;
         if (stored.value_ptr.* > 0) {
             stored.value_ptr.* -= 1;
             skipped += 1;
         } else {
             _ = try writer.record(.{
-                .cmd = entry.cmd,
+                .cmd = cmd,
                 .cwd = cwd,
                 .exit_code = 0, // Unknown for imported history
                 .duration_ms = 0, // Unknown for imported history

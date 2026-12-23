@@ -1,6 +1,7 @@
 const std = @import("std");
 const sqlite = @import("sqlite");
 const catalog = @import("catalog.zig");
+const redact = @import("../redact.zig");
 
 pub const Entry = struct {
     cmd: []const u8,
@@ -18,6 +19,7 @@ pub const Entry = struct {
 pub const Writer = struct {
     db: *sqlite.Db,
     statements: [8]sqlite.DynamicStatement,
+    redaction: redact.Options,
 
     const Statement = enum { event_exists, directory_insert, directory_get, command_insert, command_get, event_insert, command_update, location_update };
     const queries = [_][]const u8{
@@ -46,7 +48,7 @@ pub const Writer = struct {
             statement.* = try db.prepareDynamic(query);
             initialized += 1;
         }
-        return .{ .db = db, .statements = statements };
+        return .{ .db = db, .statements = statements, .redaction = .fromEnvironment() };
     }
 
     pub fn deinit(self: *Writer) void {
@@ -54,7 +56,6 @@ pub const Writer = struct {
     }
 
     pub fn record(self: *Writer, entry: Entry, allocator: std.mem.Allocator, now: i64) !bool {
-        _ = allocator; // The compatibility signature remains; hashes are no longer allocated.
         _ = now; // Score keys use execution timestamps, not import/process-launch time.
         if (entry.cmd.len == 0) return error.EmptyCommand;
         if (entry.cwd.len == 0) return error.EmptyPath;
@@ -68,11 +69,15 @@ pub const Writer = struct {
         if (entry.event_id) |event| {
             if (try self.row(.event_exists, i64, .{event}) != null) return false;
         }
+        // Every history write passes here, so no caller can store recognizable secrets.
+        const redacted = try redact.redact(allocator, entry.cmd, self.redaction);
+        defer if (redacted) |text| allocator.free(text);
+        const cmd: []const u8 = redacted orelse entry.cmd;
         try self.execute(.directory_insert, .{entry.cwd});
         const directory = (try self.row(.directory_get, i64, .{entry.cwd})) orelse return error.MissingCatalogMetadata;
-        try self.execute(.command_insert, .{ entry.cmd, catalog.unknown_score_key });
+        try self.execute(.command_insert, .{ cmd, catalog.unknown_score_key });
         const Current = struct { id: i64, score_key: f64, last_used: ?i64, latest_history_id: ?i64 };
-        const current = (try self.row(.command_get, Current, .{entry.cmd})) orelse return error.MissingCatalogMetadata;
+        const current = (try self.row(.command_get, Current, .{cmd})) orelse return error.MissingCatalogMetadata;
         try self.execute(.event_insert, .{ current.id, directory, entry.exit_code, entry.duration_ms, entry.session_id, entry.hostname, entry.timestamp, entry.event_id });
         const event = sqlite.c.sqlite3_last_insert_rowid(self.db.db);
         const newest = current.last_used == null or entry.timestamp > current.last_used.? or

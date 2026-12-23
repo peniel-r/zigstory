@@ -18,8 +18,9 @@ below are proposals, not authorization to implement or promises of delivery date
   full match counts, bounded result strings and indexed cached pages.
 - Immediate recording uses durable per-event payloads and background importer
   launch; normal exit drains pending launches, and failed events are retryable.
-- PSReadLine sensitive/history-filtering decisions are respected. This is **not**
-  active secret redaction or database encryption.
+- PSReadLine sensitive/history-filtering decisions are respected, and recognizable
+  secrets in other commands are redacted before payloads or history are written.
+  This is **not** database encryption.
 - Ctrl+R/Ctrl+F insert selections without touching the clipboard. Direct standalone
   selection still copies; fzf preserves multiline commands with NUL record framing.
 - Predictor packaging, read-only warm-up, cache invalidation and schema checks,
@@ -72,15 +73,11 @@ The project currently uses local builds and validation, not GitHub Actions.
 
 Ensure data hygiene and security for sensitive command history.
 
-### Active Secret Redaction
-- **Goal**: Prevent sensitive credentials entering persisted history and payloads.
-- **Proposed work**: shared, configurable sanitization across shell recording,
-  direct CLI input and imports. `src/db/write.zig` was retired; the current writer
-  is `src/db/record.zig` and durable payloads originate in `scripts/zsprofile.ps1`.
-- Sanitize **before the pending JSON file is written**, not merely before SQL
-  insertion. Otherwise a failed recording still leaves plaintext credentials.
-- Test token formats, quoting, multiline input, false positives and safe exclusions.
-- Redacted commands must not be silently treated as executable originals.
+### Redaction of Existing History
+- New commands are redacted (see README.md), but rows stored earlier are not.
+- Offer an explicit scan that reports matches without printing the secrets, then
+  redacts chosen commands, merging with an already redacted command when needed.
+- Consider user-defined patterns beyond token prefixes, and per-command exclusions.
 
 ### Leading-Space Privacy Mode
 - Opt out of recording an individual command by prefixing it with a space.

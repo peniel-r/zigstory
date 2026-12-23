@@ -48,6 +48,14 @@ internal static class Schema3Checks
             Require(Text(predictor, "a%").SequenceEqual(["a% literal"]) &&
                 Text(predictor, "a_").SequenceEqual(["a_ literal"]) &&
                 Text(predictor, @"C:\").SequenceEqual([@"C:\tools\run"]), "Schema-3 predictor preserves literal wildcard and path matching");
+            RunCli(executable, directory, "add", "--cmd", "vault login --password hunter2", "--cwd", "local");
+            RunCli(executable, directory, "add", "--cmd", "vault status", "--cwd", "local");
+            predictor.SetWorkingDirectory("local");
+            var contextual = Text(predictor, "vault");
+            predictor.SetWorkingDirectory(null);
+            Require(Text(predictor, "vault").SequenceEqual(["vault status"]) && contextual.SequenceEqual(["vault status"]) &&
+                Scalar(writer, "SELECT COUNT(*) FROM commands WHERE cmd='vault login --password <REDACTED>'") == 1,
+                "Redacted commands are stored but never suggested");
             CheckContext(executable, directory, writer, predictor);
             Execute(writer, "UPDATE catalog_metadata SET half_life_seconds=1");
             Require(Text(predictor, "git").Length == 0, "Predictor refuses mismatched ranking policy instead of returning stale cached results");

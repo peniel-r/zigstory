@@ -6,6 +6,9 @@
 > `docs/catalog-prototype.md` are authoritative for normalized commands/directories,
 > `history_events`, trigram searches, exponential 30-day decay and atomic upgrades.
 > The detailed schema/ranking examples below describe the legacy schema-2 design.
+> `redact.zig` redacts secrets for every write; `Protect-ZigstoryCommand` in
+> `scripts/zsprofile.ps1` repeats its rules for pending payloads, and both must
+> match `src/redaction_cases.json`.
 > `db/record.zig` now owns the reusable normalized writer, `db/catalog.zig` the
 > catalog, and `db/legacy_schema.zig` exists only for legacy migration/fixtures.
 > `history` is a read-only compatibility view; obsolete `ranking.zig` APIs were

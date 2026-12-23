@@ -530,3 +530,60 @@ test "recalculation rebuilds partially populated statistics and handles sparse I
     try std.testing.expectEqual(@as(i64, 1), try scalar(&db, "SELECT frequency AS value FROM commands WHERE cmd = 'legacy'"));
     try std.testing.expectError(error.InvalidBatchSize, recalc.recalcRanks(.{ .db_path = path, .batch_size = 0 }, allocator, io));
 }
+
+test "redaction matches the shared cases, is idempotent and can be disabled" {
+    const Case = struct { name: []const u8, input: []const u8, expected: []const u8, prefixes: []const u8 = "" };
+    const parsed = try std.json.parseFromSlice([]Case, allocator, @embedFile("redaction_cases.json"), .{});
+    defer parsed.deinit();
+    for (parsed.value) |case| {
+        // Samples are split with {+} so that secret scanners ignore this repository.
+        const input = try std.mem.replaceOwned(u8, allocator, case.input, "{+}", "");
+        defer allocator.free(input);
+        const options: zigstory.redact.Options = .{ .prefixes = case.prefixes };
+        const result = try zigstory.redact.redact(allocator, input, options);
+        defer if (result) |text| allocator.free(text);
+        std.testing.expectEqualStrings(case.expected, result orelse input) catch |err| {
+            std.debug.print("Redaction case failed: {s}\n", .{case.name});
+            return err;
+        };
+        try std.testing.expect(try zigstory.redact.redact(allocator, result orelse input, options) == null);
+        try std.testing.expect(try zigstory.redact.redact(allocator, input, .{ .enabled = false }) == null);
+    }
+}
+
+test "every writer stores redacted commands and re-imports match earlier originals" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const secret = "tool --password hunter2";
+    const redacted = "tool --password <REDACTED>";
+    try tmp.dir.writeFile(io, .{ .sub_path = "history.txt", .data = secret ++ "\necho one\n" ++ secret ++ "\ntool --password other3\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "events.json", .data = "[{\"cmd\":\"" ++ secret ++ "\",\"cwd\":\"local\",\"event_id\":\"one\"}]" });
+    const history = try tmp.dir.realPathFileAlloc(io, "history.txt", allocator);
+    defer allocator.free(history);
+    const events = try tmp.dir.realPathFileAlloc(io, "events.json", allocator);
+    defer allocator.free(events);
+    var db = try zigstory.db.initDb(":memory:");
+    defer db.deinit();
+
+    // One original stored before redaction existed.
+    {
+        var writer = try zigstory.record.Writer.init(&db);
+        defer writer.deinit();
+        writer.redaction = .{ .enabled = false };
+        try db.exec("BEGIN IMMEDIATE", .{}, .{});
+        _ = try writer.record(.{ .cmd = secret, .cwd = "local", .exit_code = 0, .duration_ms = 0, .session_id = "s", .hostname = "h", .timestamp = 1 }, allocator, 1);
+        try db.exec("COMMIT", .{}, .{});
+    }
+    const first = try import_history.importHistoryFile(&db, history, "local", allocator, io, false);
+    try std.testing.expectEqual(@as(usize, 3), first.imported);
+    try std.testing.expectEqual(@as(usize, 1), first.skipped);
+    const second = try import_history.importHistoryFile(&db, history, "local", allocator, io, false);
+    try std.testing.expectEqual(@as(usize, 0), second.imported);
+
+    try add.addCommand(&db, .{ .cmd = secret, .cwd = "local", .exit_code = 0, .duration_ms = 0 }, allocator, io);
+    _ = try import_history.importRecordingFile(&db, events, "local", allocator, io);
+    try std.testing.expectEqual(@as(i64, 4), try scalar(&db, "SELECT COUNT(*) FROM history WHERE cmd='" ++ redacted ++ "'"));
+    // Only the earlier original remains, also in the search index.
+    try std.testing.expectEqual(@as(i64, 1), try scalar(&db, "SELECT COUNT(*) FROM history WHERE instr(cmd,'hunter2')+instr(cmd,'other3')>0"));
+    try std.testing.expectEqual(@as(i64, 0), try scalar(&db, "SELECT COUNT(*) FROM commands_fts WHERE commands_fts MATCH '\"other3\"'"));
+}

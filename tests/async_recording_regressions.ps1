@@ -51,7 +51,8 @@ try {
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
         $node.Name -in @('Global:Get-ZigstoryRecordingDirectory', 'Global:Start-ZigstoryRecordingImport',
             'Global:Initialize-ZigstoryRecordingExit', 'Global:Complete-ZigstoryRecordings',
-            'Global:Retry-ZigstoryPendingRecordings', 'Global:ZigstoryRecordCommand', 'Global:Write-ZigstoryLog')
+            'Global:Retry-ZigstoryPendingRecordings', 'Global:ZigstoryRecordCommand', 'Global:Write-ZigstoryLog',
+            'Global:Protect-ZigstoryCommand', 'Global:Get-ZigstoryRedactionRules', 'Global:Find-ZigstorySecret', 'Global:Get-ZigstorySecretValue')
     }, $true)) { Invoke-Expression $function.Extent.Text }
 
     if ($LaunchAndExit) {

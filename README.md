@@ -566,6 +566,41 @@ By default that covers lines that look like they contain secrets (for example
 `AddToHistoryHandler` installed before `zsprofile.ps1` is loaded: returning
 `MemoryOnly` or `$false` keeps a command out of zigstory as well.
 
+### Secret redaction
+
+Recognizable secrets in all other commands are replaced with `<REDACTED>` before
+anything is written: the pending payload, the database and its search index. This
+covers live recording, `zigstory add`, and both kinds of import.
+
+```powershell
+curl -H "Authorization: Bearer abc123" https://api.example.com
+# stored as: curl -H "Authorization: Bearer <REDACTED>" https://api.example.com
+```
+
+Redacted: values given to names ending in `password`, `pwd`, `passphrase`,
+`secret`, `token`, or an API, access or account key (as options, assignments, JSON,
+headers, query or connection strings); `Authorization` headers; URL and `curl -u`
+passwords; `ConvertTo-SecureString` literals; PEM private keys; and common GitHub,
+GitLab, AWS, Google, Slack, Stripe, npm, PyPI, SendGrid, Hugging Face,
+DigitalOcean, `sk-` and JSON Web Token formats. Variables such as
+`$env:API_TOKEN`, subexpressions and `<placeholders>` are kept.
+
+A redacted command cannot run as stored. Search still finds it, so replace
+`<REDACTED>` before running it; predictions never suggest it.
+
+```powershell
+$env:ZIGSTORY_REDACT_PREFIXES = 'corp_;acme-'  # Also redact tokens starting with these
+$env:ZIGSTORY_REDACTION = 'Off'                # Store commands unchanged
+```
+
+Set these in your profile. A prefix needs at least three letters, digits, `_` or `-`,
+and matches when eight or more such characters follow.
+
+Redaction recognizes patterns, so it is not a guarantee: a secret passed as a plain
+argument (`login me hunter2`) or a short option (`mysql -phunter2`) is not detected.
+It does not change commands stored earlier (use `zigstory delete`) or PSReadLine's
+own history file.
+
 ### Local performance profiling
 
 ```powershell
