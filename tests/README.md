@@ -167,9 +167,7 @@ Result-string arenas are bounded independently of SQLite TEMP ID storage.
 Budgets use warm OS caches and generous regression thresholds, not universal
 latency promises. Process-memory sampling may miss transient peaks.
 
-The project does not use GitHub Actions. `.github\workflows\performance.yml` is an
-unused optional definition, not an active validation service or merge prerequisite.
-Run the documented checks locally. The profiler now includes an empty native
+The project does not use GitHub Actions; run the documented checks locally. The profiler now includes an empty native
 executable's process-creation/wall/CPU times to distinguish host startup overhead.
 
 Windows `just performance` also checks an idle input reader and a producer blocked
