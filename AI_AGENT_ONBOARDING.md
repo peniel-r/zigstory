@@ -21,7 +21,7 @@
 4. [Architecture & Data Flow](#4-architecture--data-flow)
 5. [Database Schema](#5-database-schema)
 6. [CLI Commands Reference](#6-cli-commands-reference)
-7. [Zig 0.16 Patterns & Breaking Changes](#7-zig-016-patterns--breaking-changes)
+7. [Zig 0.17 Patterns & Breaking Changes](#7-zig-017-patterns--breaking-changes)
 8. [Zig Coding Standards](#8-zig-coding-standards)
 9. [PowerShell 7+ Integration](#9-powershell-7-integration)
 10. [Build, Run & Test](#10-build-run--test)
@@ -56,7 +56,7 @@
 
 | Technology | Version | Role |
 |---|---|---|
-| **Zig** | **0.16.0** (minimum) | Application language — entire binary |
+| **Zig** | **0.17.1** (minimum) | Application language — entire binary |
 | **.NET SDK** | **> 8.0** | Tooling, scripting, and any auxiliary .NET utilities |
 | **PowerShell** | **7+** (PS Core) | Primary target shell; history source and runtime hook |
 
@@ -64,8 +64,8 @@
 
 | Package | Version / Commit | Role |
 |---|---|---|
-| `zig-sqlite` (`vrischmann`) | `3.48.0` · `fb73a6c` | SQLite bindings with FTS5 enabled |
-| `libvaxis` (`rockorager`) | `0.6.0` · `60a507c` | TUI rendering, terminal I/O, keyboard events |
+| `zig-sqlite` (`vrischmann`) | `3.48.0` · `1eba1e4` | SQLite bindings with FTS5 enabled |
+| `libvaxis` (`rockorager`) | `0.6.0` · `30c3095` | TUI rendering, terminal I/O, keyboard events |
 
 The predictor compiles against `System.Management.Automation` 7.4.6 but uses the
 host PowerShell runtime after publishing. Only the standalone regression harness
@@ -99,7 +99,7 @@ depends on the full PowerShell SDK. The profile starts optional read-only
 
 ```
 zigstory/
-├── build.zig              # Build script (Zig 0.16 API)
+├── build.zig              # Build script (Zig 0.17 API)
 ├── build.zig.zon          # Package manifest, dependency URLs + hashes
 ├── AGENTS.md              # AI agent workflow guide (Engram-centric)
 ├── AI_AGENT_ONBOARDING.md # ← this document
@@ -356,9 +356,20 @@ zigstory --help
 
 ---
 
-## 7. Zig 0.16 Patterns & Breaking Changes
+## 7. Zig 0.17 Patterns & Breaking Changes
 
-This project targets **Zig 0.16.0** (minimum declared in `build.zig.zon`). Many standard library APIs changed significantly from 0.13/0.14. **Always use the patterns below — never revert to old APIs.**
+This project targets **Zig 0.17.1** (minimum declared in `build.zig.zon`). Many standard library APIs changed significantly from 0.13/0.14. **Always use the patterns below — never revert to old APIs.**
+
+### Changed in 0.17
+
+| ❌ Old (0.16) | ✅ New (0.17) |
+|---|---|
+| `[_]T{x} ** n` | `const a: [n]T = @splat(x);` |
+| `std.fmt.bufPrintZ(buf, fmt, args)` | `std.fmt.bufPrintSentinel(buf, fmt, args, 0)` |
+| `allocator.dupeZ(u8, s)` | `allocator.dupeSentinel(u8, s, 0)` |
+| `@intFromEnum(e)` | `@backingInt(e)` |
+| `if (b.args) \|args\| run.addArgs(args)` | `run.addPassthruArgs()` |
+| `-Doptimize=fast` / `Debug` | `-Doptimize=fast` / `debug` (old names are deprecated aliases) |
 
 ### I/O and Filesystem
 
@@ -570,9 +581,9 @@ zigstory import --file path\to\history.json
 ### Prerequisites
 
 ```powershell
-# Verify Zig 0.16
+# Verify Zig 0.17
 zig version
-# Expected output: 0.16.0 (or newer patch)
+# Expected output: 0.17.1 (or newer 0.17 patch)
 
 # Verify .NET SDK
 dotnet --version
@@ -586,7 +597,7 @@ $PSVersionTable.PSVersion
 ### Fetch Dependencies
 
 ```powershell
-# Download pinned dependencies and apply the checked-in SQLite compatibility patch
+# Download the pinned dependencies
 just prepare
 ```
 
@@ -594,7 +605,7 @@ just prepare
 
 ```powershell
 zig build                    # Debug build (default)
-zig build -Doptimize=ReleaseFast   # Optimised release build
+zig build -Doptimize=fast   # Optimised release build
 ```
 
 ### Run
@@ -614,8 +625,8 @@ zig build test
 just performance             # Synthetic 100k-row latency/memory regression gates
 ```
 
-`just prepare` requires exactly Zig 0.16.0 and Git; ordinary dependency fetching
-alone does not apply the required compatibility patch. See `docs\sqlite-patch.md`.
+`just prepare` requires Zig 0.17.1 or a newer 0.17 patch release. Dependencies are
+used unpatched, so a plain `zig build` also fetches everything it needs.
 `profile-tools` builds headless TUI, internal-startup, empty-native-process and
 substring benchmarks. Local validation is authoritative; this project does not
 use GitHub Actions.
@@ -776,7 +787,7 @@ type:requirement AND NOT link(validates, type:test_case)
 ```powershell
 # ── Build & Run ──────────────────────────────────────────────
 zig build                              # Compile debug
-zig build -Doptimize=ReleaseFast       # Compile release
+zig build -Doptimize=fast       # Compile release
 zig build run                          # Run (shows help)
 zig build run -- search                # TUI search
 zig build run -- import                # Import PS history
@@ -799,7 +810,7 @@ engram update req.001 --set "context.status=implemented"
 engram metrics --json
 engram release-status --json
 
-# ── Key Zig 0.16 Idioms ───────────────────────────────────────
+# ── Key Zig 0.17 Idioms ───────────────────────────────────────
 # Filesystem
 std.Io.Dir.cwd().openFile(io, path, .{})
 std.Io.Dir.cwd().createDirPath(io, dir_path)

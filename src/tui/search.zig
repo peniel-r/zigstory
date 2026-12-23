@@ -58,7 +58,7 @@ pub const SearchState = struct {
     fn dropCache(self: *SearchState, allocator: std.mem.Allocator) void {
         if (self.cache_table) |table| {
             var buffer: [128]u8 = undefined;
-            const sql = std.fmt.bufPrintZ(&buffer, "DROP TABLE IF EXISTS temp.{s}", .{table}) catch unreachable;
+            const sql = std.fmt.bufPrintSentinel(&buffer, "DROP TABLE IF EXISTS temp.{s}", .{table}, 0) catch unreachable;
             self.cache_db.?.execDynamic(sql, .{}, .{}) catch |err| {
                 std.log.err("Failed to release search cache: {}", .{err});
             };

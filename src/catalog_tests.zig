@@ -94,8 +94,8 @@ test "catalog trigram candidates preserve literal LIKE and directory semantics" 
         "git",                      "Git",                        "it",         "g",       "",          "%_\\", "\"quoted\"", "\u{e9}t\u{e9}", "\u{c9}T\u{c9}",
         "\u{4e2d}\u{6587}\u{641c}", "\u{1f469}\u{200d}\u{1f680}", "first\nsec", "a\x00bc", "not found",
     };
-    var expected_global = [_][]i64{&.{}} ** queries.len;
-    var expected_local = [_][]i64{&.{}} ** queries.len;
+    var expected_global: [queries.len][]i64 = @splat(&.{});
+    var expected_local: [queries.len][]i64 = @splat(&.{});
     defer for (expected_global, expected_local) |global, local| {
         allocator.free(global);
         allocator.free(local);

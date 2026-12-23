@@ -17,7 +17,7 @@
         -KeepDb         Do not delete the test database after the run
 
 .NOTES
-    Requires: Zig 0.16+, PowerShell 7+
+    Requires: Zig 0.17.1+, PowerShell 7+
 #>
 
 param(
@@ -141,8 +141,8 @@ Write-Info "Repo root : $RepoRoot"
 # Verify Zig version
 $ZigVer = (zig version 2>&1)
 Write-Info "Zig       : $ZigVer"
-if ($ZigVer -notmatch '^0\.16') {
-    Write-Fail "Zig 0.16.x required (got $ZigVer)"
+if ($ZigVer -notmatch '^0\.17\.') {
+    Write-Fail "Zig 0.17.x required (got $ZigVer)"
     exit 1
 }
 
@@ -632,32 +632,35 @@ Write-Head "T20 — sqlite3 DB introspection (optional)"
 # ─────────────────────────────────────────────────────────────────────────────
 $sqlite3 = Get-Command sqlite3 -ErrorAction SilentlyContinue
 if ($sqlite3) {
-    $histCount = Query-DB "SELECT COUNT(*) FROM history;"
+    $histCount = Query-DB "SELECT COUNT(*) FROM history_events;"
     if ([int]$histCount -gt 0) {
-        Write-Pass "T20-A: DB history table has $histCount rows"
+        Write-Pass "T20-A: DB history_events table has $histCount rows"
         $script:Passed++
     } else {
-        Write-Fail "T20-A: DB history table is empty"
+        Write-Fail "T20-A: DB history_events table is empty"
         $script:Failed++
         $script:Errors.Add("T20-A")
     }
 
-    $statsCount = Query-DB "SELECT COUNT(*) FROM command_stats;"
+    $statsCount = Query-DB "SELECT COUNT(*) FROM commands;"
     if ([int]$statsCount -gt 0) {
-        Write-Pass "T20-B: DB command_stats has $statsCount rows"
+        Write-Pass "T20-B: DB commands catalog has $statsCount rows"
         $script:Passed++
     } else {
-        Write-Fail "T20-B: DB command_stats is empty (should be populated by recalc-rank)"
+        Write-Fail "T20-B: DB commands catalog is empty"
         $script:Failed++
         $script:Errors.Add("T20-B")
     }
 
-    $rankNull = Query-DB "SELECT COUNT(*) FROM history WHERE rank IS NULL OR rank = 0;"
-    Write-Info "T20-C: rows with rank=0 or NULL: $rankNull (expected low after recalc)"
+    $unlinked = Query-DB "SELECT COUNT(*) FROM commands WHERE latest_history_id IS NULL;"
+    Write-Info "T20-C: commands without a latest event: $unlinked (expected 0)"
     $script:Passed++  # informational only
 
-    $ftsCount = Query-DB "SELECT COUNT(*) FROM history_fts;"
-    if ([int]$ftsCount -gt 0) {
+    $ftsCount = Query-DB "SELECT COUNT(*) FROM commands_fts;"
+    if ($ftsCount -match 'no such module: fts5') {
+        Write-Skip "T20-D: sqlite3 on PATH was built without FTS5"
+        $script:Skipped++
+    } elseif ([int]$ftsCount -gt 0) {
         Write-Pass "T20-D: FTS5 index has $ftsCount rows"
         $script:Passed++
     } else {

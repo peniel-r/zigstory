@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) !void {
     _ = args.skip();
     const path = args.next() orelse return error.MissingDatabasePath;
     if (args.next() != null) return error.UnexpectedArgument;
-    const path_z = try allocator.dupeZ(u8, path);
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     var db = try sqlite.Db.init(.{
         .mode = .{ .File = path_z },

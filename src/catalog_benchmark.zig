@@ -6,6 +6,11 @@ const catalog = zigstory.catalog;
 const old_search = @import("tui/search.zig");
 
 const samples = 21;
+const nested_path = blk: {
+    var path: []const u8 = "";
+    for (0..20) |_| path = path ++ "nested\\";
+    break :blk path;
+};
 const Case = struct { query: []const u8, cwd: ?[]const u8 = null };
 const cases = [_]Case{
     .{ .query = "cmd " }, .{ .query = "cmd 000001" },           .{ .query = "no match" },
@@ -35,15 +40,15 @@ pub fn main(init: std.process.Init) !void {
     while (arguments.next()) |option| {
         if (std.mem.eql(u8, option, "--disk-fixture")) {
             if (disk_fixture != null) return error.UnknownBenchmarkOption;
-            disk_fixture = try allocator.dupeZ(u8, arguments.next() orelse return error.MissingFixturePath);
+            disk_fixture = try allocator.dupeSentinel(u8, arguments.next() orelse return error.MissingFixturePath, 0);
         } else if (std.mem.eql(u8, option, "--mostly-unique")) {
             unique_count = 100000;
         } else if (std.mem.eql(u8, option, "--long-directories")) {
             long_directories = true;
         } else return error.UnknownBenchmarkOption;
     }
-    const local_directory = if (long_directories) "C:\\synthetic\\" ++ "nested\\" ** 20 ++ "local" else "local";
-    const other_directory = if (long_directories) "C:\\synthetic\\" ++ "nested\\" ** 20 ++ "other" else "other";
+    const local_directory = if (long_directories) "C:\\synthetic\\" ++ nested_path ++ "local" else "local";
+    const other_directory = if (long_directories) "C:\\synthetic\\" ++ nested_path ++ "other" else "other";
     var query_cases = cases;
     query_cases[4].cwd = local_directory;
     if (disk_fixture) |path| {
@@ -71,8 +76,8 @@ pub fn main(init: std.process.Init) !void {
     , .{}, .{ unique_count, @as([]const u8, local_directory), @as([]const u8, other_directory), unique_count });
     const baseline_bytes = try usedBytes(&db);
     var results: [cases.len]Result = undefined;
-    var first_ids = [_][]i64{&.{}} ** cases.len;
-    var deep_ids = [_][]i64{&.{}} ** cases.len;
+    var first_ids: [cases.len][]i64 = @splat(&.{});
+    var deep_ids: [cases.len][]i64 = @splat(&.{});
     defer for (first_ids, deep_ids) |first, deep| {
         allocator.free(first);
         allocator.free(deep);

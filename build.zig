@@ -36,12 +36,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    // Zig 0.16: Build.Step.Compile no longer exposes linkLibC().
-    // Linking libc is handled via module/executable options or dependency modules.
     if (target.result.os.tag == .windows) {
-        // Zig 0.16: link system libraries at the Module level.
-        // The executable's root_module is a *std.Build.Module so call the
-        // Module API to add a system library.
         exe.root_module.linkSystemLibrary("user32", .{});
     }
 
@@ -170,7 +165,5 @@ pub fn build(b: *std.Build) void {
 
     run_cmd.step.dependOn(b.getInstallStep());
 
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 }

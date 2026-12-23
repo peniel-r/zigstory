@@ -31,7 +31,7 @@ pub const Logger = struct {
     }
 
     pub fn write(self: *Logger, level: Level, event: []const u8, code: ?[]const u8) !void {
-        if (@intFromEnum(level) > @intFromEnum(self.level) or self.level == .Off) return;
+        if (@backingInt(level) > @backingInt(self.level) or self.level == .Off) return;
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const dir = std.Io.Dir.cwd();
@@ -98,7 +98,7 @@ pub fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comp
         std.log.defaultLog(level, scope, format, args);
         return;
     };
-    const enabled = logger.level != .Off and @intFromEnum(mapped) <= @intFromEnum(logger.level);
+    const enabled = logger.level != .Off and @backingInt(mapped) <= @backingInt(logger.level);
     // Disabling file logging must not hide an operation's console diagnostic.
     if (level == .err or level == .warn or enabled) std.log.defaultLog(level, scope, format, args);
     if (!enabled) return;

@@ -23,7 +23,7 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
     defer args.deinit();
     _ = args.skip();
     const path = args.next() orelse return error.MissingDatabasePath;
-    const path_z = try allocator.dupeZ(u8, path);
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     start = std.Io.Timestamp.now(clock_io, .awake);
     var db = try zigstory.db.initDb(path_z);

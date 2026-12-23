@@ -458,7 +458,7 @@ test "rendering truncates whole graphemes and highlights by terminal columns" {
 
 test "status text keeps long queries and selection counts intact" {
     const allocator = std.testing.allocator;
-    const query = "q" ** 600;
+    const query: []const u8 = &@as([600]u8, @splat('q'));
     const searching = try statusText(allocator, true, query, 0, 0, 3, 2, "Current Dir", false, "");
     defer allocator.free(searching);
     try std.testing.expect(std.mem.indexOf(u8, searching, query) != null);

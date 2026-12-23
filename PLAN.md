@@ -573,3 +573,17 @@ not edited. Restart PowerShell to load the new DLL and hook in normal sessions.
 
 The user subsequently authorized committing this deployment note and pushing all
 current branch changes on November 6. No merge was requested.
+
+## Zig 0.17.1 migration (December 23, 2026)
+
+- [x] Repin zig-sqlite to `1eba1e4` and libvaxis to `30c3095` (its `zig-0.17`
+  branch); both support Zig 0.17 upstream.
+- [x] Remove the local SQLite compatibility and libvaxis shutdown patches. The
+  statement-preparation workarounds are not needed on 0.17.1, and libvaxis now
+  wakes its own Windows reader on stop.
+- [x] Port `build.zig` and sources to the 0.17 language/std changes, and scripts to
+  the new optimize mode names.
+- [x] Build the historical schema-2 revision with an explicit Zig 0.16.0
+  (`-LegacyZig`) in `tests\schema_upgrade_regressions.ps1`.
+- [x] Point functional test T20 at schema-3 tables; it was previously skipped
+  wherever `sqlite3` was not on PATH.

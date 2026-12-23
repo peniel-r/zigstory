@@ -87,11 +87,11 @@ pub const Writer = struct {
     }
 
     fn execute(self: *Writer, key: Statement, values: anytype) !void {
-        try self.statements[@intFromEnum(key)].exec(.{}, values);
+        try self.statements[@backingInt(key)].exec(.{}, values);
     }
 
     fn row(self: *Writer, key: Statement, comptime T: type, values: anytype) !?T {
-        var rows = try self.statements[@intFromEnum(key)].iterator(T, values);
+        var rows = try self.statements[@backingInt(key)].iterator(T, values);
         return rows.next(.{});
     }
 };

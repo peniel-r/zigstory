@@ -117,7 +117,7 @@ rank-first plan, avoiding full rank-index walks for moderately selective prefixe
 - **OS**: Windows (win32)
 - **Shell**: PowerShell 7+
 - **Build Tools**:
-   - [Zig](https://ziglang.org/) 0.16.0 (0.17 is not yet supported)
+   - [Zig](https://ziglang.org/) 0.17.1 or a newer 0.17 patch release
   - [.NET 8 SDK](https://dotnet.microsoft.com/)
 - **Optional**: [fzf](https://github.com/junegunn/fzf) for fzf-based search
 
@@ -132,7 +132,7 @@ The easiest way to install `zigstory` is using the provided installation script.
 git clone https://github.com/yourusername/zigstory.git
 cd zigstory
 
-# 2. Fetch dependencies and apply the checked-in SQLite compatibility and Vaxis shutdown patches
+# 2. Fetch the pinned dependencies
 just prepare
 
 # 3. Build and install automatically
@@ -155,7 +155,7 @@ If you prefer to install manually:
 
    ```powershell
    just prepare
-   zig build -Doptimize=ReleaseFast
+   zig build -Doptimize=fast
    ```
 
 2. **Build the C# Predictor**:
@@ -202,7 +202,7 @@ The TUI reads the terminal size and draws its first frame without waiting for a
 resize event. This avoids a blank alternate screen on terminals that do not emit
 an initial resize event, including Windows Terminal configurations.
 
-After updating the TUI binary, rebuild with Zig 0.16 and copy
+After updating the TUI binary, rebuild with Zig 0.17 and copy
 `zig-out\bin\zigstory.exe` to `%APPDATA%\zigstory\zigstory.exe` if installed there;
 the profile integration prefers that installed copy over the development binary.
 
@@ -213,7 +213,7 @@ keep other shells closed until the upgrade finishes:
 
 ```powershell
 Set-Location C:\git\zigstory
-# If needed, build first with Zig 0.16.0 on PATH:
+# If needed, build first with Zig 0.17.1 on PATH:
 just build-zig
 just safe-upgrade
 ```
@@ -297,8 +297,8 @@ executable, `zsprofile.ps1`, and the entire `%USERPROFILE%\.zigstory` directory
 
 ```powershell
 Set-Location C:\git\zigstory
-# Build with Zig 0.16.0
-zig build -Doptimize=ReleaseFast
+# Build with Zig 0.17.1
+zig build -Doptimize=fast
 Copy-Item .\zig-out\bin\zigstory.exe "$env:APPDATA\zigstory\zigstory.exe" -Force
 $profileScript = Join-Path (Split-Path $PROFILE.CurrentUserCurrentHost) 'zsprofile.ps1'
 Copy-Item .\scripts\zsprofile.ps1 $profileScript -Force
@@ -525,8 +525,8 @@ By default that covers lines that look like they contain secrets (for example
 ### Local performance profiling
 
 ```powershell
-zig build -Doptimize=ReleaseFast
-zig build profile-tools -Doptimize=ReleaseFast
+zig build -Doptimize=fast
+zig build profile-tools -Doptimize=fast
 dotnet run --project tests\predictor\PredictorRegressionTests.csproj -c Release -- --profile "$env:USERPROFILE\.zigstory\history.db" "$PWD\zig-out\bin\zigstory.exe" "$PWD\zig-out\bin\zigstory-tui-profile.exe"
 ```
 
@@ -551,9 +551,8 @@ This builds the CLI, four profiling tools and the Windows input-shutdown probe,
 then checks a private 100,000-row fixture. The project uses **local validation, not GitHub Actions**; see
 [`tests\README.md`](tests/README.md) for thresholds and limitations.
 
-`just prepare` also applies the pinned libvaxis Windows shutdown patch. This
-prevents input-loop exit from depending on another key event or a terminal status
-response. `just performance` checks idle-reader and full-queue shutdown in an
+The pinned libvaxis revision wakes its own Windows input reader on shutdown, so
+exit does not depend on another key event or a terminal status response. `just performance` checks idle-reader and full-queue shutdown in an
 isolated console; see [`docs/vaxis-windows-stop.md`](docs/vaxis-windows-stop.md).
 
 Substring searches materialize deduplicated IDs in a SQLite TEMP table once per

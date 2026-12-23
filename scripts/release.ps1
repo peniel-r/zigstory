@@ -64,7 +64,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     try {
         & (Join-Path $PSScriptRoot 'prepare-dependencies.ps1')
         if ($LASTEXITCODE -ne 0) { throw 'Dependency preparation failed.' }
-        & zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows
+        & zig build -Doptimize=fast -Dtarget=x86_64-windows
         if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
         Publish-ZigstoryUpgradePredictor $repo $published
         $null = New-ZigstoryReleaseBundle $repo $published ([IO.Path]::GetFullPath($OutputDirectory)) $Version

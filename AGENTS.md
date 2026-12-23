@@ -23,7 +23,7 @@ This guide provides AI agents with a structured workflow for integrating with En
 - Never use global variables for large structs
 - Use `ArenaAllocator` for frame-scoped data
 - Use `PoolAllocator` for background tasks
-- Target Zig 0.16.0 (the pinned dependencies are not yet compatible with 0.17)
+- Target Zig 0.17.1 (or a newer 0.17 patch release)
 - Prefer `ArrayListUnmanaged` for array list implementation
 
 ---

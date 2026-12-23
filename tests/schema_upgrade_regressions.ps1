@@ -1,10 +1,15 @@
 #Requires -Version 7.4
 param(
     [string]$Exe = (Join-Path (Split-Path $PSScriptRoot -Parent) 'zig-out\bin\zigstory.exe'),
-    [string]$LegacyRevision = 'cb51319'
+    [string]$LegacyRevision = 'cb51319',
+    # The legacy revision predates Zig 0.17 and must be built with its own compiler.
+    [Parameter(Mandatory)][string]$LegacyZig
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$LegacyZig = (Get-Command $LegacyZig -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$legacyZigVersion = & $LegacyZig version
+if ($LASTEXITCODE -ne 0 -or $legacyZigVersion -ne '0.16.0') { throw "LegacyZig must be Zig 0.16.0 (got $legacyZigVersion)." }
 $repo = Split-Path $PSScriptRoot -Parent
 $directory = Join-Path $env:LOCALAPPDATA ("Temp\opencode\schema-upgrade-" + [Guid]::NewGuid().ToString('N'))
 $savedHome = $env:USERPROFILE
@@ -29,14 +34,16 @@ try {
     $null = New-Item -ItemType Directory -Path $directory
     $archive = Join-Path $directory 'legacy.zip'
     $source = Join-Path $directory 'legacy-source'
-    & git -C $repo archive --format=zip "--output=$archive" $LegacyRevision
+    # Keep LF endings: a CRLF-converted patch would not match its LF package sources.
+    & git -C $repo -c core.autocrlf=false archive --format=zip "--output=$archive" $LegacyRevision
     if ($LASTEXITCODE -ne 0) { throw 'Could not archive the known schema-2 revision.' }
     Expand-Archive -LiteralPath $archive -DestinationPath $source
-    # Dependencies are copied, never changed/discarded in the working repository.
-    Copy-Item -LiteralPath (Join-Path $repo 'zig-pkg') -Destination (Join-Path $source 'zig-pkg') -Recurse
+    # The archive fetches and patches its own pinned dependencies; the working
+    # repository's packages are never used or changed.
+    & (Join-Path $source 'scripts\prepare-dependencies.ps1') -Zig $LegacyZig
     Push-Location $source
     try {
-        & zig build -Doptimize=ReleaseFast
+        & $LegacyZig build -Doptimize=ReleaseFast
         if ($LASTEXITCODE -ne 0) { throw 'Legacy CLI build failed.' }
     } finally { Pop-Location }
     $script:oldExe = Join-Path $source 'zig-out\bin\zigstory.exe'

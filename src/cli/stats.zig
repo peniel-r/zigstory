@@ -175,7 +175,7 @@ fn printTopCommands(w: *std.Io.Writer, db: *sqlite.Db, allocator: std.mem.Alloca
 
 fn printHourlyDistribution(w: *std.Io.Writer, db: *sqlite.Db, allocator: std.mem.Allocator) !void {
     // Initialize array for 24 hours
-    var hours = [_]i64{0} ** 24;
+    var hours: [24]i64 = @splat(0);
     var max_count: i64 = 0;
 
     var stmt = try db.prepare(hourly_sql);

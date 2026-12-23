@@ -71,12 +71,12 @@ states and committed-write invalidation.
 
 ## Repeatable validation
 
-With Zig 0.16.0 on PATH:
+With Zig 0.17.1 on PATH:
 
 ```powershell
 zig build test
-zig build test -Doptimize=ReleaseFast
-zig build catalog-prototype -Doptimize=ReleaseFast
+zig build test -Doptimize=fast
+zig build catalog-prototype -Doptimize=fast
 & .\zig-out\bin\zigstory-catalog-benchmark.exe
 pwsh -NoProfile -File tests\catalog_regressions.ps1
 ```

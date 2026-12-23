@@ -4,7 +4,7 @@ set shell := ["pwsh.exe", "-NoProfile", "-Command"]
 
 # Build the zig application in release mode
 build-zig:
-    @zig build -Doptimize=ReleaseFast
+    @zig build -Doptimize=fast
 
 # Build the predictor plugin in release mode (publish for win-x64)
 build-plugin:
@@ -33,18 +33,18 @@ release version:
 terminal-profile:
     @pwsh -NoProfile -File scripts\terminal-profile.ps1
 
-# Fetch pinned dependencies and apply the existing Zig 0.16 SQLite compatibility patch
+# Fetch the pinned dependencies (requires Zig 0.17.1+)
 prepare:
     @pwsh -NoProfile -File scripts\prepare-dependencies.ps1
 
-# Run synthetic latency and bounded-memory budgets (requires Zig 0.16 and .NET 8+)
+# Run synthetic latency and bounded-memory budgets (requires Zig 0.17.1+ and .NET 8+)
 performance: build-zig
-    @zig build profile-tools -Doptimize=ReleaseFast
+    @zig build profile-tools -Doptimize=fast
     @$dotnet = (Get-Command dotnet.exe).Source; $scoop = Join-Path $env:USERPROFILE 'scoop\apps\dotnet-sdk\current\dotnet.exe'; if (Test-Path -LiteralPath $scoop) { $dotnet = $scoop }; $env:DOTNET_ROOT = Split-Path $dotnet; $env:DOTNET_ROOT_X64 = $env:DOTNET_ROOT; & $dotnet run --project tests\predictor\PredictorRegressionTests.csproj -c Release -- --performance-check "{{justfile_directory()}}\zig-out\bin\zigstory.exe" "{{justfile_directory()}}\zig-out\bin\zigstory-tui-profile.exe" "{{justfile_directory()}}\zig-out\bin\zigstory-search-benchmark.exe"
 
 # Build in debug mode
 debug-zig:
-    @zig build -Doptimize=Debug
+    @zig build -Doptimize=debug
 
 # Build plugin in debug mode
 debug-plugin:

@@ -15,7 +15,7 @@ payload writing, but excludes user prompt rendering.
 
 | Tool | Minimum Version |
 |------|----------------|
-| Zig | 0.16.0 |
+| Zig | 0.17.1 |
 | PowerShell | 7.4 (predictor upgrade validation requires .NET 8+) |
 | .NET SDK | 8.0 |
 | sqlite3 (optional) | any | ← enables T20 DB-introspection tests |
@@ -39,13 +39,13 @@ pwsh -NoProfile -File tests/run_tests.ps1 -KeepDb
 
 ## Test Groups
 
-Core and TUI regressions run with Zig 0.16:
+Core and TUI regressions run with Zig 0.17:
 
 ```powershell
 zig build test
 zig build test-core
 zig build test-tui
-zig build test -Doptimize=ReleaseFast
+zig build test -Doptimize=fast
 
 # After building the executable
 pwsh -NoProfile -File tests\json_regressions.ps1
@@ -103,8 +103,8 @@ its default filtering, rotation and persistent database-error diagnostics.
 For aggregate profiling of a real local history, without printing command text:
 
 ```powershell
-zig build -Doptimize=ReleaseFast
-zig build profile-tools -Doptimize=ReleaseFast
+zig build -Doptimize=fast
+zig build profile-tools -Doptimize=fast
 dotnet run --project tests\predictor\PredictorRegressionTests.csproj -c Release -- --profile "$env:USERPROFILE\.zigstory\history.db" "$PWD\zig-out\bin\zigstory.exe" "$PWD\zig-out\bin\zigstory-tui-profile.exe"
 ```
 
@@ -145,7 +145,7 @@ database file. All databases are temporary; no profile is loaded or installed.
 just performance
 ```
 
-Requires Zig 0.16.0, .NET SDK 8+ and prepared dependencies (`just prepare`).
+Requires Zig 0.17.1, .NET SDK 8+ and prepared dependencies (`just prepare`).
 The recipe builds ReleaseFast CLI/profile tools and runs temporary synthetic
 100,000-row fixtures. No installed files, profile or user history are modified.
 
@@ -173,8 +173,7 @@ Run the documented checks locally. The profiler now includes an empty native
 executable's process-creation/wall/CPU times to distinguish host startup overhead.
 
 Windows `just performance` also checks an idle input reader and a producer blocked
-on a full event queue. `just prepare` applies the pinned libvaxis shutdown patch;
-see `docs\vaxis-windows-stop.md`. The added probe is a console correctness check,
+on a full event queue; see `docs\vaxis-windows-stop.md`. The added probe is a console correctness check,
 not a terminal-latency benchmark.
 
 ## Terminal and release checks
@@ -250,7 +249,7 @@ directory on exit.  No existing user data is touched.
 To build/run the separate synthetic schema comparison:
 
 ```powershell
-zig build catalog-prototype -Doptimize=ReleaseFast
+zig build catalog-prototype -Doptimize=fast
 pwsh -NoProfile -File tests\catalog_regressions.ps1
 ```
 
@@ -259,15 +258,16 @@ equivalence, storage, allocation peak and cleanup. Production startup now upgrad
 versions 0/1/2 atomically to 3; core tests cover rollback and normalized writer,
 cache/browse/filter behavior, >50k matches and bounded memory.
 
-Additional actual-binary checks (Zig 0.16 and SDK required):
+Additional actual-binary checks. The schema-upgrade script also needs a Zig 0.16.0
+compiler, because it builds a historical revision that predates Zig 0.17:
 
 ```powershell
 dotnet run --project tests\predictor\PredictorRegressionTests.csproj -c Release -- --schema3-check "$PWD\zig-out\bin\zigstory.exe"
-pwsh -NoProfile -File tests\schema_upgrade_regressions.ps1
+pwsh -NoProfile -File tests\schema_upgrade_regressions.ps1 -LegacyZig C:\tools\zig-0.16.0\zig.exe
 ```
 
-The schema-upgrade script archives/builds `cb51319` in a disposable directory,
-copies prepared dependencies without altering the repository, and tests old-binary
+The schema-upgrade script archives/builds `cb51319` in a disposable directory with
+that revision's own pinned and patched dependencies, and tests old-binary
 refusal after a real migration plus byte-identical rollback to the original schema-2
 database/executable. The predictor check spans a live migration and verifies
 score ordering, cache invalidation and unsupported schema/policy refusal.

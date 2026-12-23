@@ -70,8 +70,8 @@ The project currently uses local builds and validation, not GitHub Actions.
 - Existing SHA256 checks detect corruption; they are not signatures.
 
 ### Toolchain Maintenance
-- Zig 0.16.0 remains the supported compiler. A Zig 0.17 migration requires updating
-  build APIs and verifying pinned SQLite/libvaxis dependencies and patches.
+- Zig 0.17.1 is the supported compiler and the pinned dependencies are unpatched.
+  A Zig 0.18 migration requires repinning SQLite/libvaxis and rerunning all suites.
 - Keep hosted CI optional; local validation remains authoritative unless the
   project explicitly adopts a hosted service.
 
