@@ -611,4 +611,6 @@ current branch changes on November 6. No merge was requested.
   for originals stored before redaction existed.
 - [x] Add an off switch and custom token prefixes.
 
-Existing rows are not rewritten; see FUTURE.md.
+- [x] Clean commands stored earlier with `zigstory redact`: a scan that never shows
+  secrets, then `--id` or `--all` with `--yes`. Merge identical results, keep all
+  executions, and rewrite the file so old text does not remain in unused space.

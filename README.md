@@ -598,8 +598,27 @@ and matches when eight or more such characters follow.
 
 Redaction recognizes patterns, so it is not a guarantee: a secret passed as a plain
 argument (`login me hunter2`) or a short option (`mysql -phunter2`) is not detected.
-It does not change commands stored earlier (use `zigstory delete`) or PSReadLine's
-own history file.
+It does not change PSReadLine's own history file.
+
+#### `zigstory redact`
+
+Commands stored before redaction existed, or while it was off, are changed only
+when you ask:
+
+```powershell
+zigstory redact                           # Lists matches; the secrets are not shown
+zigstory redact --id 1234 --id 1250 --yes # Redacts those commands
+zigstory redact --all --yes               # Redacts every match
+```
+
+Each match shows an execution ID and the command as it would be stored. An ID covers
+every execution of that command. All executions are kept, and commands that become
+identical are merged. There is no undo: use `zigstory delete` to remove a command
+entirely. The database file is then rewritten so that old text does not remain in
+unused space; if another program prevents that, the command says so.
+
+Redacting history does not make an exposed secret safe again, so replace it. Copies
+in PSReadLine's history file, `.zigstory\pending` and upgrade backups stay.
 
 ### Local performance profiling
 

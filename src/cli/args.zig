@@ -11,6 +11,7 @@ pub const Action = union(enum) {
     maintenance: void,
     perf: PerfParams,
     delete: DeleteParams,
+    redact: RedactParams,
     help: void,
 };
 
@@ -36,6 +37,12 @@ pub const DeleteParams = struct {
     id: i64,
     /// Every execution of the same exact command, not only this one.
     all: bool = false,
+    confirmed: bool = false,
+};
+
+pub const RedactParams = struct {
+    /// Executions whose commands are redacted; empty means every match.
+    ids: []const i64 = &.{},
     confirmed: bool = false,
 };
 
@@ -83,6 +90,8 @@ pub fn parse(allocator: std.mem.Allocator, process_args: std.process.Args) !Acti
         return .maintenance;
     } else if (std.mem.eql(u8, command, "delete")) {
         return .{ .delete = try parseDelete(&iter) };
+    } else if (std.mem.eql(u8, command, "redact")) {
+        return .{ .redact = try parseRedact(allocator, &iter) };
     } else if (std.mem.eql(u8, command, "perf")) {
         return parsePerf(allocator, &iter);
     } else if (std.mem.eql(u8, command, "-h") or std.mem.eql(u8, command, "--help")) {
@@ -159,6 +168,29 @@ pub fn parseDelete(iter: anytype) !DeleteParams {
     }
     params.id = id orelse return error.MissingRequiredArgs;
     return params;
+}
+
+/// Caller owns `ids`.
+pub fn parseRedact(allocator: std.mem.Allocator, iter: anytype) !RedactParams {
+    var ids: std.ArrayListUnmanaged(i64) = .empty;
+    errdefer ids.deinit(allocator);
+    var all = false;
+    var confirmed = false;
+    while (iter.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--id")) {
+            try ids.append(allocator, try std.fmt.parseInt(i64, iter.next() orelse return error.MissingArgValue, 10));
+        } else if (std.mem.eql(u8, arg, "--all")) {
+            all = true;
+        } else if (std.mem.eql(u8, arg, "--yes")) {
+            confirmed = true;
+        } else {
+            return error.UnknownRedactOption;
+        }
+    }
+    if (all and ids.items.len > 0) return error.ConflictingRedactOptions;
+    // Rewriting history always names what to rewrite.
+    if (confirmed and !all and ids.items.len == 0) return error.MissingRequiredArgs;
+    return .{ .ids = try ids.toOwnedSlice(allocator), .confirmed = confirmed };
 }
 
 fn parseList(_: std.mem.Allocator, iter: *std.process.Args.Iterator) !Action {

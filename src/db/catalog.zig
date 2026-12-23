@@ -3,6 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sqlite = @import("sqlite");
 const recording = @import("record.zig");
+const redact = @import("../redact.zig");
 
 pub const version = 3;
 pub const half_life_seconds: f64 = 30 * 86400;
@@ -257,26 +258,12 @@ pub fn deleteHistory(db: *sqlite.Db, event_id: i64, target: DeleteTarget) !?i64 
             .command => try db.exec("DELETE FROM history_events WHERE command_id=?", .{}, .{command}),
         }
         const count: i64 = sqlite.c.sqlite3_changes(db.db);
-        try db.exec("DELETE FROM command_locations WHERE command_id=?", .{}, .{command});
         if (try integer(db, "SELECT COUNT(*) FROM history_events WHERE command_id=?", .{command}) == 0) {
+            try db.exec("DELETE FROM command_locations WHERE command_id=?", .{}, .{command});
             try db.exec("DELETE FROM commands WHERE id=?", .{}, .{command});
             // An FTS delete only adds a tombstone; rebuilding drops the old terms.
             try exec(db, "INSERT INTO commands_fts(commands_fts) VALUES('rebuild')");
-        } else {
-            try db.exec(
-                \\INSERT INTO command_locations SELECT command_id,directory_id,MAX(timestamp),zs_catalog_latest(id,timestamp)
-                \\ FROM history_events WHERE command_id=? GROUP BY command_id,directory_id
-            , .{}, .{command});
-            try db.exec(
-                \\UPDATE commands SET
-                \\ frequency=(SELECT COUNT(*) FROM history_events WHERE command_id=commands.id),
-                \\ success_count=(SELECT COUNT(*) FROM history_events WHERE command_id=commands.id AND exit_code=0),
-                \\ last_used=(SELECT MAX(timestamp) FROM history_events WHERE command_id=commands.id),
-                \\ latest_history_id=(SELECT zs_catalog_latest(id,timestamp) FROM history_events WHERE command_id=commands.id),
-                \\ score_key=(SELECT zs_catalog_decay(timestamp) FROM history_events WHERE command_id=commands.id)
-                \\ WHERE id=?
-            , .{}, .{command});
-        }
+        } else try summarizeCommand(db, command);
         try exec(db, "DELETE FROM directories WHERE NOT EXISTS(SELECT 1 FROM history_events WHERE directory_id=directories.id)");
         try exec(db, "COMMIT");
         break :blk count;
@@ -285,6 +272,107 @@ pub fn deleteHistory(db: *sqlite.Db, event_id: i64, target: DeleteTarget) !?i64 
     // the deletion itself is already committed.
     exec(db, "PRAGMA wal_checkpoint(TRUNCATE)") catch {};
     return deleted;
+}
+
+/// Recomputes one command's locations, counts and score from its executions.
+fn summarizeCommand(db: *sqlite.Db, command: i64) !void {
+    try db.exec("DELETE FROM command_locations WHERE command_id=?", .{}, .{command});
+    try db.exec(
+        \\INSERT INTO command_locations SELECT command_id,directory_id,MAX(timestamp),zs_catalog_latest(id,timestamp)
+        \\ FROM history_events WHERE command_id=? GROUP BY command_id,directory_id
+    , .{}, .{command});
+    try db.exec(
+        \\UPDATE commands SET
+        \\ frequency=(SELECT COUNT(*) FROM history_events WHERE command_id=commands.id),
+        \\ success_count=(SELECT COUNT(*) FROM history_events WHERE command_id=commands.id AND exit_code=0),
+        \\ last_used=(SELECT MAX(timestamp) FROM history_events WHERE command_id=commands.id),
+        \\ latest_history_id=(SELECT zs_catalog_latest(id,timestamp) FROM history_events WHERE command_id=commands.id),
+        \\ score_key=(SELECT zs_catalog_decay(timestamp) FROM history_events WHERE command_id=commands.id)
+        \\ WHERE id=?
+    , .{}, .{command});
+}
+
+pub const SecretMatch = struct {
+    command_id: i64,
+    /// Latest execution, which identifies the command to users.
+    event_id: i64,
+    executions: i64,
+    redacted: []const u8,
+};
+
+/// Finds stored commands with recognizable secrets, newest first. With `event_ids`,
+/// only those executions' commands are checked, and unknown IDs are an error.
+pub fn findSecrets(db: *sqlite.Db, options: redact.Options, event_ids: ?[]const i64, arena: std.mem.Allocator) ![]SecretMatch {
+    var selected: std.AutoHashMapUnmanaged(i64, void) = .empty;
+    for (event_ids orelse &.{}) |id| {
+        const command = (try optionalInteger(db, "SELECT command_id FROM history_events WHERE id=?", .{id})) orelse return error.HistoryEntryNotFound;
+        try selected.put(arena, command, {});
+    }
+    const Row = struct { id: i64, cmd: []const u8, event_id: i64, executions: i64 };
+    var stmt = try db.prepare("SELECT id,cmd,COALESCE(latest_history_id,0),frequency FROM commands ORDER BY last_used DESC,latest_history_id DESC");
+    defer stmt.deinit();
+    var rows = try stmt.iterator(Row, .{});
+    var matches: std.ArrayListUnmanaged(SecretMatch) = .empty;
+    // Command text is needed only while checking it.
+    var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer scratch.deinit();
+    while (try rows.nextAlloc(scratch.allocator(), .{})) |row| {
+        defer _ = scratch.reset(.retain_capacity);
+        if (event_ids != null and !selected.contains(row.id)) continue;
+        const text = try redact.redact(scratch.allocator(), row.cmd, options) orelse continue;
+        try matches.append(arena, .{ .command_id = row.id, .event_id = row.event_id, .executions = row.executions, .redacted = try arena.dupe(u8, text) });
+    }
+    return matches.items;
+}
+
+pub const RedactResult = struct {
+    commands: usize,
+    executions: i64,
+    /// False when another connection kept old text from being cleared from unused space.
+    scrubbed: bool,
+};
+
+/// Permanently rewrites stored commands to their redacted form in one transaction.
+/// Executions and their metadata are kept. Commands that become identical, also to
+/// one that was already redacted, are merged.
+pub fn redactHistory(db: *sqlite.Db, options: redact.Options, event_ids: ?[]const i64, allocator: std.mem.Allocator) !RedactResult {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    try registerAggregates(db);
+    try exec(db, "PRAGMA secure_delete=ON");
+    var result: RedactResult = .{ .commands = 0, .executions = 0, .scrubbed = false };
+    {
+        try exec(db, "BEGIN IMMEDIATE");
+        errdefer recording.rollback(db);
+        try checkSchema(db);
+        const matches = try findSecrets(db, options, event_ids, arena.allocator());
+        for (matches) |match| {
+            if (try optionalInteger(db, "SELECT id FROM commands WHERE cmd=? COLLATE BINARY", .{match.redacted})) |target| {
+                try db.exec("UPDATE history_events SET command_id=? WHERE command_id=?", .{}, .{ target, match.command_id });
+                try db.exec("DELETE FROM command_locations WHERE command_id=?", .{}, .{match.command_id});
+                try db.exec("DELETE FROM commands WHERE id=?", .{}, .{match.command_id});
+                try summarizeCommand(db, target);
+            } else try db.exec("UPDATE commands SET cmd=? WHERE id=?", .{}, .{ match.redacted, match.command_id });
+            result.commands += 1;
+            result.executions += match.executions;
+        }
+        // FTS edits only add tombstones; rebuilding drops the old terms.
+        if (matches.len > 0) try exec(db, "INSERT INTO commands_fts(commands_fts) VALUES('rebuild')");
+        try exec(db, "COMMIT");
+    }
+    result.scrubbed = scrub(db);
+    return result;
+}
+
+/// Rewrites the file and empties the WAL. Pages written before secure deletion was
+/// enabled can hold old text in unused space, which only a rewrite removes.
+fn scrub(db: *sqlite.Db) bool {
+    exec(db, "VACUUM") catch return false;
+    var stmt = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)") catch return false;
+    defer stmt.deinit();
+    var rows = stmt.iterator(struct { busy: i64, log: i64, checkpointed: i64 }, .{}) catch return false;
+    const row = (rows.next(.{}) catch return false) orelse return false;
+    return row.busy == 0;
 }
 
 const max_detail_characters = 65536;

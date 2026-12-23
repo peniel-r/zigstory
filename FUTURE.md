@@ -73,10 +73,10 @@ The project currently uses local builds and validation, not GitHub Actions.
 
 Ensure data hygiene and security for sensitive command history.
 
-### Redaction of Existing History
-- New commands are redacted (see README.md), but rows stored earlier are not.
-- Offer an explicit scan that reports matches without printing the secrets, then
-  redacts chosen commands, merging with an already redacted command when needed.
+### Redaction Extensions
+- New commands are redacted, and `zigstory redact` cleans earlier ones (see README.md).
+- Upgrade backups and PSReadLine's history file can still hold secrets; offer to
+  find and clean those explicitly.
 - Consider user-defined patterns beyond token prefixes, and per-command exclusions.
 
 ### Leading-Space Privacy Mode

@@ -20,6 +20,7 @@ pub fn printHelp() void {
         \\    import      Import existing PowerShell history
         \\    list        List recent commands and their execution IDs
         \\    delete      Permanently delete executions from history
+        \\    redact      Find and redact secrets in commands stored earlier
         \\    stats       Display history statistics
         \\    perf        Display performance metrics for directory
         \\    recalc-rank Compatibility alias for catalog/search-index repair
@@ -282,6 +283,8 @@ pub fn printCommandHelp(command: []const u8) void {
         printListHelp();
     } else if (std.mem.eql(u8, command, "delete")) {
         printDeleteHelp();
+    } else if (std.mem.eql(u8, command, "redact")) {
+        printRedactHelp();
     } else if (std.mem.eql(u8, command, "stats")) {
         printStatsHelp();
     } else if (std.mem.eql(u8, command, "perf")) {
@@ -315,6 +318,35 @@ fn printAddHelp() void {
         \\EXAMPLES:
         \\    zigstory add --cmd "git status" --cwd "C:\projects"
         \\    zigstory add --cmd "npm test" --cwd "C:\app" --exit 1 --duration 5432
+        \\
+        \\
+    ;
+    std.debug.print("{s}", .{help_text});
+}
+
+fn printRedactHelp() void {
+    const help_text =
+        \\
+        \\zigstory redact - Find and redact secrets in commands stored earlier
+        \\
+        \\USAGE:
+        \\    zigstory redact [--id <ID>... | --all] [--yes]
+        \\
+        \\OPTIONS:
+        \\    --id <ID>                Only this command; repeat for more
+        \\    --all                    Every command with a recognizable secret
+        \\    --yes                    Redact; without it, only list matches
+        \\
+        \\DESCRIPTION:
+        \\    Lists commands with their secrets replaced by <REDACTED>, never the
+        \\    secrets themselves. Redacting keeps every execution but has no undo.
+        \\    Copies outside the database are not touched: PSReadLine's history file,
+        \\    failed recordings in .zigstory\pending, and upgrade backups.
+        \\
+        \\EXAMPLES:
+        \\    zigstory redact
+        \\    zigstory redact --id 1234 --id 1250 --yes
+        \\    zigstory redact --all --yes
         \\
         \\
     ;

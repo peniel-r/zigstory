@@ -78,6 +78,31 @@ try {
     $env:ZIGSTORY_REDACTION = 'off'
     & $exePath add --cmd 'tool --password kept-4' --cwd local 2>&1 | Out-Null
     Assert-True ((Protect-ZigstoryCommand 'x --token abc') -ceq 'x --token abc' -and (Test-StoredText 'kept-4')) 'Redaction can be turned off explicitly'
+
+    # Clean up history stored without redaction. Enough rows, imported in several
+    # batches, to split pages and leave stale copies in their unused space.
+    foreach ($batch in 1..4) {
+        $entries = foreach ($i in 1..500) {
+            @{ cmd = "deploy --name job$(($i * 7919) % 2000) --password stale-secret-$batch-$i"; cwd = "dir$($i % 9)"; event_id = "stale-$batch-$i" }
+        }
+        $json = Join-Path $directory 'stale.json'
+        [IO.File]::WriteAllText($json, (ConvertTo-Json $entries -Compress))
+        & $exePath import --file $json 2>&1 | Out-Null
+    }
+    Assert-True (Test-StoredText 'stale-secret-3-77') 'The cleanup fixture starts with stored secrets'
+    $listing = & $exePath redact | Out-String
+    Assert-True ($LASTEXITCODE -eq 0 -and $listing -match 'Dry run: 2001 command' -and $listing -notmatch 'stale-secret|kept-4') 'Scanning lists matches without showing secrets'
+    Assert-True (Test-StoredText 'stale-secret-3-77') 'Scanning changes nothing'
+    & $exePath redact --yes 2>&1 | Out-Null
+    Assert-True ($LASTEXITCODE -ne 0 -and (Test-StoredText 'kept-4')) 'Redacting requires --id or --all'
+    $id = [regex]::Match($listing, 'ID (\d+) \| 1 execution\(s\)\r?\n   tool --password').Groups[1].Value
+    & $exePath redact --id $id --yes | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0 -and -not (Test-StoredText 'kept-4') -and (Test-StoredText 'stale-secret-3-77')) 'Redacting by ID changes only that command'
+    $timer.Restart()
+    $done = & $exePath redact --all --yes | Out-String
+    Assert-True ($LASTEXITCODE -eq 0 -and $done -match 'Redacted 2000 command' -and $done -notmatch 'Another program') "All remaining matches are redacted ($($timer.ElapsedMilliseconds) ms)"
+    Assert-True (-not (Test-StoredText 'stale-secret')) 'No stored secret remains anywhere in the database files'
+    Assert-True ((& $exePath redact | Out-String) -match 'No recognizable secrets') 'A second scan finds nothing'
 } finally {
     foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
     if (Test-Path -LiteralPath $directory) { Remove-Item -LiteralPath $directory -Recurse -Force }

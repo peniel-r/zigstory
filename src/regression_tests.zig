@@ -6,6 +6,7 @@ const import_history = @import("cli/import.zig");
 const recalc = @import("cli/recalc.zig");
 const selection = @import("cli/selection.zig");
 const output = @import("cli/output.zig");
+const redact_history = @import("cli/redact.zig");
 
 const allocator = std.testing.allocator;
 const io = std.testing.io;
@@ -586,4 +587,108 @@ test "every writer stores redacted commands and re-imports match earlier origina
     // Only the earlier original remains, also in the search index.
     try std.testing.expectEqual(@as(i64, 1), try scalar(&db, "SELECT COUNT(*) FROM history WHERE instr(cmd,'hunter2')+instr(cmd,'other3')>0"));
     try std.testing.expectEqual(@as(i64, 0), try scalar(&db, "SELECT COUNT(*) FROM commands_fts WHERE commands_fts MATCH '\"other3\"'"));
+}
+
+test "redact options name what to change before anything is rewritten" {
+    var scan = TestArgs{ .args = &.{} };
+    const listed = try zigstory.cli.parseRedact(allocator, &scan);
+    try std.testing.expect(listed.ids.len == 0 and !listed.confirmed);
+    var some = TestArgs{ .args = &.{ "--id", "7", "--yes", "--id", "9" } };
+    const chosen = try zigstory.cli.parseRedact(allocator, &some);
+    defer allocator.free(chosen.ids);
+    try std.testing.expectEqualSlices(i64, &.{ 7, 9 }, chosen.ids);
+    try std.testing.expect(chosen.confirmed);
+    var bare = TestArgs{ .args = &.{"--yes"} };
+    try std.testing.expectError(error.MissingRequiredArgs, zigstory.cli.parseRedact(allocator, &bare));
+    var both = TestArgs{ .args = &.{ "--id", "7", "--all" } };
+    try std.testing.expectError(error.ConflictingRedactOptions, zigstory.cli.parseRedact(allocator, &both));
+    var unknown = TestArgs{ .args = &.{ "--id", "7", "--force" } };
+    try std.testing.expectError(error.UnknownRedactOption, zigstory.cli.parseRedact(allocator, &unknown));
+}
+
+test "redaction excerpts are one line around the marker without splitting UTF-8" {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try redact_history.writeExcerpt(&out.writer, "éééééééééééééééééééééééééééééééééééééééééééééééééé\n\x1b[31m--token <REDACTED>éééééééééééééééééééééééééééééééééééééééééééééééééé");
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out.written()));
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), "...") and std.mem.endsWith(u8, out.written(), "..."));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "--token <REDACTED>") != null);
+    try std.testing.expect(std.mem.indexOfAny(u8, out.written(), "\n\x1b") == null);
+}
+
+test "redaction reports when an open reader keeps old text in the write-ahead log" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(home);
+    var reader = try zigstory.db.openUserDb(home, allocator, io);
+    defer reader.deinit();
+    var db = try zigstory.db.openUserDb(home, allocator, io);
+    defer db.deinit();
+    {
+        var writer = try zigstory.record.Writer.init(&db);
+        defer writer.deinit();
+        writer.redaction = .{ .enabled = false };
+        try db.exec("BEGIN IMMEDIATE", .{}, .{});
+        _ = try writer.record(.{ .cmd = "tool --password hunter2", .cwd = "a", .exit_code = 0, .duration_ms = 0, .session_id = "s", .hostname = "h", .timestamp = 1 }, allocator, 1);
+        try db.exec("COMMIT", .{}, .{});
+    }
+    try reader.exec("BEGIN", .{}, .{});
+    _ = try scalar(&reader, "SELECT COUNT(*) FROM commands");
+    const blocked = try zigstory.catalog.redactHistory(&db, .{}, null, allocator);
+    try std.testing.expect(blocked.commands == 1 and !blocked.scrubbed);
+    try reader.exec("COMMIT", .{}, .{});
+    // An idle connection, such as the predictor's, does not block the cleanup.
+    const finished = try zigstory.catalog.redactHistory(&db, .{}, null, allocator);
+    try std.testing.expect(finished.commands == 0 and finished.scrubbed);
+}
+
+test "redacting stored history merges commands, keeps executions and matches a full repair" {
+    var db = try zigstory.db.initDb(":memory:");
+    defer db.deinit();
+    const catalog = zigstory.catalog;
+    {
+        var writer = try zigstory.record.Writer.init(&db);
+        defer writer.deinit();
+        writer.redaction = .{ .enabled = false };
+        try db.exec("BEGIN IMMEDIATE", .{}, .{});
+        const rows = [_]struct { cmd: []const u8, cwd: []const u8, exit: i32 }{
+            .{ .cmd = "tool --password first1", .cwd = "a", .exit = 0 }, .{ .cmd = "tool --password second2", .cwd = "b", .exit = 1 },
+            .{ .cmd = "tool --password first1", .cwd = "b", .exit = 0 }, .{ .cmd = "tool --password <REDACTED>", .cwd = "a", .exit = 0 },
+            .{ .cmd = "other --token third3", .cwd = "a", .exit = 0 },   .{ .cmd = "git status", .cwd = "a", .exit = 0 },
+        };
+        for (rows, 1..) |row, i| _ = try writer.record(.{ .cmd = row.cmd, .cwd = row.cwd, .exit_code = row.exit, .duration_ms = 5, .session_id = "s", .hostname = "h", .timestamp = @intCast(i * 86400) }, allocator, 0);
+        try db.exec("COMMIT", .{}, .{});
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const matches = try catalog.findSecrets(&db, .{}, null, arena.allocator());
+    try std.testing.expectEqual(@as(usize, 3), matches.len);
+    for (matches) |match| try std.testing.expect(std.mem.indexOf(u8, match.redacted, "<REDACTED>") != null);
+
+    // An unknown ID changes nothing, even next to a valid one.
+    try std.testing.expectError(error.HistoryEntryNotFound, catalog.redactHistory(&db, .{}, &.{ 5, 999 }, allocator));
+    try std.testing.expectEqual(@as(i64, 1), try scalar(&db, "SELECT COUNT(*) FROM commands WHERE cmd='other --token third3'"));
+
+    // Any execution selects its whole command; others stay.
+    const one = try catalog.redactHistory(&db, .{}, &.{1}, allocator);
+    try std.testing.expectEqual(@as(usize, 1), one.commands);
+    try std.testing.expectEqual(@as(i64, 2), one.executions);
+    try std.testing.expectEqual(@as(usize, 2), (try catalog.findSecrets(&db, .{}, null, arena.allocator())).len);
+
+    const rest = try catalog.redactHistory(&db, .{}, null, allocator);
+    try std.testing.expectEqual(@as(usize, 2), rest.commands);
+    try std.testing.expectEqual(@as(usize, 0), (try catalog.redactHistory(&db, .{}, null, allocator)).commands);
+    try std.testing.expectEqual(@as(i64, 6), try scalar(&db, "SELECT COUNT(*) FROM history WHERE duration_ms=5 AND session_id='s' AND timestamp=id*86400"));
+    try std.testing.expectEqual(@as(i64, 3), try scalar(&db, "SELECT COUNT(*) FROM commands"));
+    try std.testing.expectEqual(@as(i64, 4), try scalar(&db, "SELECT frequency FROM commands WHERE cmd='tool --password <REDACTED>' AND success_count=3 AND last_used=4*86400 AND latest_history_id=4"));
+    try std.testing.expectEqual(@as(i64, 0), try scalar(&db, "SELECT COUNT(*) FROM commands_fts WHERE commands_fts MATCH '\"first1\" OR \"second2\" OR \"third3\"'"));
+
+    // Incremental summaries equal a complete rebuild.
+    try db.exec("CREATE TEMP TABLE before AS SELECT cmd,frequency,success_count,last_used,latest_history_id,round(score_key,9) k FROM commands", .{}, .{});
+    try db.exec("CREATE TEMP TABLE places AS SELECT * FROM command_locations", .{}, .{});
+    try catalog.repair(&db);
+    try std.testing.expectEqual(@as(i64, 0), try scalar(&db, "SELECT COUNT(*) FROM (SELECT * FROM before EXCEPT SELECT cmd,frequency,success_count,last_used,latest_history_id,round(score_key,9) FROM commands)"));
+    try std.testing.expectEqual(@as(i64, 0), try scalar(&db, "SELECT COUNT(*) FROM (SELECT * FROM places EXCEPT SELECT * FROM command_locations)"));
+    try std.testing.expectEqual(try scalar(&db, "SELECT COUNT(*) FROM places"), try scalar(&db, "SELECT COUNT(*) FROM command_locations"));
 }

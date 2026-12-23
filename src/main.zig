@@ -6,6 +6,7 @@ const add = @import("cli/add.zig");
 const import_history = @import("cli/import.zig");
 const consume = @import("cli/consume.zig");
 const delete_history = @import("cli/delete.zig");
+const redact_history = @import("cli/redact.zig");
 const repository = @import("repository.zig");
 const list_history = @import("cli/list.zig");
 const fzf_search = @import("cli/fzf.zig");
@@ -229,6 +230,14 @@ fn run(init: std.process.Init, metrics: ?*timing.Metrics) !void {
             defer db.deinit();
             delete_history.run(&db, params, allocator, init.io) catch |err| {
                 std.log.err("Error deleting history: {}", .{err});
+                std.process.exit(1);
+            };
+        },
+        .redact => |params| {
+            var db = try openDatabase(init, allocator);
+            defer db.deinit();
+            redact_history.run(&db, params, allocator, init.io) catch |err| {
+                std.log.err("Error redacting history: {}", .{err});
                 std.process.exit(1);
             };
         },
