@@ -60,13 +60,9 @@ run:
 # Clean build artifacts
 clean:
     @echo "Cleaning zig artifacts..."
-    @rm -rf zig-out zig-cache
+    @'zig-out', '.zig-cache' | Where-Object { Test-Path -LiteralPath $_ } | Remove-Item -Recurse -Force -ErrorAction Stop
     @echo "Cleaning plugin artifacts..."
-    @rm -rf src/predictor/bin src/predictor/obj
-
-# Push with SSH key
-push:
-    @set GIT_SSH_COMMAND=ssh -i C:/Users/mfweax/.ssh/gitlab -o IdentitiesOnly=yes && git push
+    @'src/predictor/bin', 'src/predictor/obj' | Where-Object { Test-Path -LiteralPath $_ } | Remove-Item -Recurse -Force -ErrorAction Stop
 
 # Default recipe (show help)
 default:
