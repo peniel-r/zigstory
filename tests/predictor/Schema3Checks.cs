@@ -48,6 +48,7 @@ internal static class Schema3Checks
             Require(Text(predictor, "a%").SequenceEqual(["a% literal"]) &&
                 Text(predictor, "a_").SequenceEqual(["a_ literal"]) &&
                 Text(predictor, @"C:\").SequenceEqual([@"C:\tools\run"]), "Schema-3 predictor preserves literal wildcard and path matching");
+            CheckContext(executable, directory, writer, predictor);
             Execute(writer, "UPDATE catalog_metadata SET half_life_seconds=1");
             Require(Text(predictor, "git").Length == 0, "Predictor refuses mismatched ranking policy instead of returning stale cached results");
             Execute(writer, "UPDATE catalog_metadata SET half_life_seconds=2592000; PRAGMA user_version=4");
@@ -59,6 +60,44 @@ internal static class Schema3Checks
             Environment.SetEnvironmentVariable("ZIGSTORY_LOG_DIR", savedLog);
             Directory.Delete(directory, recursive: true);
         }
+    }
+
+    private static void CheckContext(string executable, string directory, SqliteConnection writer, ZigstoryPredictor predictor)
+    {
+        var root = Path.Combine(directory, "repo");
+        var docs = Path.Combine(root, "docs");
+        var source = Path.Combine(root, "src");
+        var sibling = Path.Combine(directory, "repo2"); // Shares the root's prefix but is not inside it.
+        foreach (var path in new[] { Path.Combine(root, ".git"), docs, source, sibling }) Directory.CreateDirectory(path);
+        foreach (var (text, cwd, count) in new[] { ("ctx global", sibling, 3), ("ctx repo", source, 2), ("ctx here", docs, 1) })
+            for (var i = 0; i < count; i++) RunCli(executable, directory, "add", "--cmd", text, "--cwd", cwd);
+        string[] global = ["ctx global", "ctx repo", "ctx here"];
+        Require(Text(predictor, "ctx").SequenceEqual(global), "Without a working directory predictions use global ranking");
+        predictor.SetWorkingDirectory(docs);
+        Require(Text(predictor, "ctx").SequenceEqual(["ctx here", "ctx repo", "ctx global"]),
+            "Predictions prefer the current directory, then its repository, then global history");
+        predictor.SetWorkingDirectory(root);
+        Require(Text(predictor, "ctx").SequenceEqual(["ctx repo", "ctx here", "ctx global"]),
+            "Repository matching excludes sibling directories that share its prefix");
+        predictor.SetWorkingDirectory(sibling);
+        Require(Text(predictor, "ctx").SequenceEqual(global), "Changing directory never reuses another directory's cached ranking");
+        if (OperatingSystem.IsWindows())
+        {
+            predictor.SetWorkingDirectory(docs.ToUpperInvariant());
+            Require(Text(predictor, "ctx")[0] == "ctx here", "Windows directory context ignores case");
+        }
+        predictor.SetWorkingDirectory(docs);
+        // Enough candidates to switch to the bounded broad-prefix query.
+        Execute(writer, """
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1500)
+            INSERT INTO commands(cmd,frequency,success_count,last_used,latest_history_id,score_key)
+              SELECT printf('ctx bulk %d',i),1,1,0,0,-1000 FROM n
+            """);
+        Require(Text(predictor, "ctx").Take(3).SequenceEqual(["ctx here", "ctx repo", "ctx global"]),
+            "Broad prefixes keep directory and repository preference");
+        Execute(writer, "DELETE FROM commands WHERE cmd LIKE 'ctx bulk %'");
+        predictor.SetWorkingDirectory(null);
+        Require(Text(predictor, "ctx").SequenceEqual(global), "Clearing the working directory restores global ranking");
     }
 
     private static string[] Text(ZigstoryPredictor predictor, string input) =>

@@ -285,7 +285,11 @@ zigstory search
 | `↓` / `Ctrl+N` | Move selection down |
 | `Enter` | Select command (written to `--output`, else printed + copied to clipboard) |
 | `Shift+Space` | Toggle multi-select (max 5; Enter pipes them) |
-| `Ctrl+F` | Toggle directory filter (global ↔ current dir) |
+| `Tab` | Preview the full command and metadata |
+| `Ctrl+F` | Cycle scope (global → current dir → repository) |
+| `Ctrl+S` / `Ctrl+T` | Cycle status / time-range filters |
+| `Ctrl+E` / `Ctrl+O` | Toggle this-session / this-host filters |
+| `Ctrl+D` | Delete permanently after confirmation |
 | `Ctrl+U` | Clear search query |
 | `Backspace` | Delete last search character |
 | `Esc` | Cancel command mode |
@@ -307,6 +311,13 @@ zigstory import --file <path>     # Import from JSON batch file
 ```powershell
 zigstory list          # Last 5 entries (default)
 zigstory list 20       # Last 20 entries
+```
+
+### `delete` — Permanently delete executions
+
+```powershell
+zigstory delete --id <ID>              # Dry run (IDs come from `list`)
+zigstory delete --id <ID> [--all] --yes
 ```
 
 ### `fzf` — Pipe to fzf
@@ -520,6 +531,8 @@ try commit.exec(.{}, .{});
 PowerShell 7+ (PS Core) is the **primary host shell**. The project:
 - Reads PSReadline's `ConsoleHost_history.txt` for bulk import
 - Expects a `$PROFILE` hook to call `zigstory add` on `PSReadLine`'s `CommandValidateHandler` or similar
+- Ctrl+R also passes the typed line in a private `--query-file` and the session as `--session`
+- The prompt hook calls `SetWorkingDirectory` on the predictor so suggestions prefer the current directory and repository
 - Ctrl+R/Ctrl+F pass `--output <temp file>` and insert the selection at the prompt, leaving the clipboard untouched
 
 ### Setting Up the PS Profile Hook

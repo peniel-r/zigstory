@@ -336,6 +336,13 @@ function Global:Prompt {
         Write-Warning "zigstory recording status check failed: $($_.Exception.Message)"
     }
 
+    # Predictions prefer this directory and its repository. PowerShell does not give
+    # predictors the current directory. Set ZIGSTORY_PREDICTION_SCOPE=Global to opt out.
+    $activePredictor = Get-Variable -Name ZigstoryPredictor -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    if ($null -ne $activePredictor) {
+        $activePredictor.SetWorkingDirectory($(if ($env:ZIGSTORY_PREDICTION_SCOPE -ne 'Global') { $completedDirectory }))
+    }
+
     # Invoke the old prompt if it exists, otherwise return simple prompt
     if ($null -ne $Global:ZigstoryOldPromptScriptBlock) {
         & $Global:ZigstoryOldPromptScriptBlock
@@ -391,6 +398,7 @@ if ($dllLoaded) {
         # Open the read-only connection off the prompt/input path. Failure is
         # harmless here; a real prediction retries and reports database errors.
         $null = $predictor.WarmUpAsync()
+        $Global:ZigstoryPredictor = $predictor
     }
 
     # Enable predictive IntelliSense
@@ -411,7 +419,7 @@ if (Test-Path $Global:ZigstoryBin) {
     # Create a simple function to launch TUI search
     function Global:Search-ZigstoryHistory {
         # Launch TUI directly
-        & $Global:ZigstoryBin search
+        & $Global:ZigstoryBin search --session $Global:ZigstorySessionId
     }
 
     # Runs the TUI or fzf and returns the selected command, if any. The selection
@@ -419,9 +427,22 @@ if (Test-Path $Global:ZigstoryBin) {
     # clipboard and its history are untouched and text copied elsewhere meanwhile
     # is never mistaken for a selection.
     function Global:Invoke-ZigstorySelection {
-        param([Parameter(Mandatory)][ValidateSet('search', 'fzf')][string]$Command)
+        param(
+            [Parameter(Mandatory)][ValidateSet('search', 'fzf')][string]$Command,
+            [string]$Query
+        )
         $output = [IO.Path]::GetTempFileName()
+        $queryFile = $null
         try {
+            # Start-Process joins arguments without quoting them, so quote paths explicitly.
+            $arguments = @($Command, '--output', "`"$output`"")
+            if ($Command -eq 'search') { $arguments += '--session', $Global:ZigstorySessionId }
+            # The typed line may hold secrets, so it travels in a private file too.
+            if (-not [string]::IsNullOrWhiteSpace($Query)) {
+                $queryFile = [IO.Path]::GetTempFileName()
+                [IO.File]::WriteAllText($queryFile, $Query, [Text.UTF8Encoding]::new($false))
+                $arguments += '--query-file', "`"$queryFile`""
+            }
             $savedLaunch = $env:ZIGSTORY_TUI_LAUNCH_NS
             try {
                 if ($Command -eq 'search' -and $env:ZIGSTORY_TUI_PROFILE) {
@@ -429,13 +450,13 @@ if (Test-Path $Global:ZigstoryBin) {
                         [decimal][Diagnostics.Stopwatch]::GetTimestamp() * 1000000000 / [Diagnostics.Stopwatch]::Frequency)
                 }
                 # Start-Process -NoNewWindow is more reliable for TUIs from key handlers.
-                # It joins arguments without quoting them, so quote the path explicitly.
-                Start-Process -FilePath $Global:ZigstoryBin -ArgumentList $Command, '--output', "`"$output`"" -Wait -NoNewWindow
+                Start-Process -FilePath $Global:ZigstoryBin -ArgumentList $arguments -Wait -NoNewWindow
             } finally { $env:ZIGSTORY_TUI_LAUNCH_NS = $savedLaunch }
             $selected = [IO.File]::ReadAllText($output)
             if ($selected) { return $selected }
         } finally {
             [IO.File]::Delete($output)
+            if ($queryFile) { [IO.File]::Delete($queryFile) }
         }
     }
     
@@ -447,10 +468,14 @@ if (Test-Path $Global:ZigstoryBin) {
         Import-Module PSReadLine
         Initialize-ZigstoryHistoryCapture
         Set-PSReadLineKeyHandler -Key "Ctrl+r" -ScriptBlock {
-            $selected = Invoke-ZigstorySelection 'search'
+            # Search from what is already typed. A selection replaces the whole
+            # (possibly multiline) buffer; cancelling leaves text and cursor alone.
+            $line = $null
+            $cursor = 0
+            [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line, [ref]$cursor)
+            $selected = Invoke-ZigstorySelection 'search' -Query $line
             if ($selected) {
-                [Microsoft.PowerShell.PSConsoleReadLine]::DeleteLine()
-                [Microsoft.PowerShell.PSConsoleReadLine]::Insert($selected)
+                [Microsoft.PowerShell.PSConsoleReadLine]::Replace(0, $line.Length, $selected)
             }
         }
 

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Management.Automation;
 using System.Management.Automation.Language;
 using System.Management.Automation.Subsystem;
@@ -52,6 +53,42 @@ public class ZigstoryPredictor : ICommandPredictor, IDisposable
     private const string CatalogRankedQuery = @"
         SELECT cmd FROM commands WHERE cmd LIKE (@pattern || '') ESCAPE '\'
         ORDER BY score_key DESC,last_used DESC,latest_history_id DESC LIMIT 5";
+    // Prefer commands used in the current directory, then in its repository, then
+    // everything else; each group keeps score order. Broad prefixes consider only
+    // their highest-scoring candidates, so the work stays bounded.
+    private const string ContextTiers = @"
+        ORDER BY CASE
+            WHEN EXISTS(SELECT 1 FROM command_locations l WHERE l.command_id=c.id
+                AND l.directory_id IN (SELECT value FROM json_each(@directories))) THEN 0
+            WHEN EXISTS(SELECT 1 FROM command_locations l WHERE l.command_id=c.id
+                AND l.directory_id IN (SELECT value FROM json_each(@repository))) THEN 1
+            ELSE 2 END,score_key DESC,last_used DESC,latest_history_id DESC LIMIT 5";
+    private const string ContextPredictionQuery = @"
+        SELECT cmd FROM commands c WHERE cmd LIKE @pattern ESCAPE '\'" + ContextTiers;
+    private const string ContextRankedQuery = @"
+        SELECT cmd FROM (SELECT * FROM commands WHERE cmd LIKE (@pattern || '') ESCAPE '\'
+            ORDER BY score_key DESC,last_used DESC,latest_history_id DESC LIMIT @limit) c" + ContextTiers;
+    private static readonly string PathCollation = OperatingSystem.IsWindows() ? "NOCASE" : "BINARY";
+    private static readonly string DirectoryQuery =
+        $"SELECT json_group_array(id) FROM directories WHERE cwd=@path COLLATE {PathCollation}";
+    private static readonly string RepositoryQuery = $@"
+        SELECT json_group_array(id) FROM directories WHERE cwd=@path COLLATE {PathCollation}
+            OR (substr(cwd,1,length(@path))=@path COLLATE {PathCollation} AND substr(cwd,length(@path)+1,1) IN ('/','\'))";
+
+    /// <summary>Directory IDs relevant to the working directory, as JSON arrays.</summary>
+    private sealed record ContextIds(string Directories, string Repository);
+
+    private volatile string? _workingDirectory;
+    private string? _contextDirectory;
+    private string? _repositoryRoot;
+    private ContextIds? _contextIds;
+
+    /// <summary>
+    /// Sets the shell's current directory. PowerShell does not pass it to predictors,
+    /// so the prompt hook supplies it. Null or empty restores global ranking.
+    /// </summary>
+    public void SetWorkingDirectory(string? directory) =>
+        _workingDirectory = string.IsNullOrEmpty(directory) ? null : directory;
     
     public Guid Id => _guid;
     public string Name => "Zigstory";
@@ -128,7 +165,17 @@ public class ZigstoryPredictor : ICommandPredictor, IDisposable
                         _cacheConnection = connection;
                         _cacheDataVersion = version;
                         _cacheSchemaVersion = null;
+                        _contextIds = null;
                         _cacheSchemaVersion = ReadSupportedSchema(connection);
+                    }
+                    var directory = _workingDirectory;
+                    if (directory != _contextDirectory)
+                    {
+                        // Cached results belong to the previous directory.
+                        _resultCache.Clear();
+                        _contextIds = null;
+                        _repositoryRoot = FindRepositoryRoot(directory);
+                        _contextDirectory = directory;
                     }
                     cancellationToken.ThrowIfCancellationRequested();
                     if (_resultCache.TryGet(input, out var cachedResults) && cachedResults != null)
@@ -136,7 +183,9 @@ public class ZigstoryPredictor : ICommandPredictor, IDisposable
                         return BuildSuggestionPackage(cachedResults);
                     }
 
-                    var suggestions = QuerySuggestions(connection, input, cancellationToken, _cacheSchemaVersion.Value);
+                    if (_cacheSchemaVersion == 3 && directory is not null)
+                        _contextIds ??= ReadContextIds(connection, directory, _repositoryRoot);
+                    var suggestions = QuerySuggestions(connection, input, cancellationToken, _cacheSchemaVersion.Value, _contextIds);
                     cancellationToken.ThrowIfCancellationRequested();
                     _resultCache.Set(input, suggestions);
                     return BuildSuggestionPackage(suggestions);
@@ -197,6 +246,28 @@ public class ZigstoryPredictor : ICommandPredictor, IDisposable
         SqliteConnection connection, string input, CancellationToken cancellationToken)
         => QuerySuggestions(connection, input, cancellationToken, ReadSupportedSchema(connection));
 
+    /// <summary>Finds the closest directory containing .git (a file in worktrees).</summary>
+    private static string? FindRepositoryRoot(string? start)
+    {
+        // Path.Exists reports inaccessible or invalid paths as missing.
+        for (var directory = start; !string.IsNullOrEmpty(directory); directory = Path.GetDirectoryName(directory))
+            if (Path.Exists(Path.Combine(directory, ".git"))) return directory;
+        return null;
+    }
+
+    private static ContextIds ReadContextIds(SqliteConnection connection, string directory, string? repository)
+    {
+        return new ContextIds(Read(DirectoryQuery, directory),
+            repository is null ? "[]" : Read(RepositoryQuery, repository.TrimEnd('/', '\\')));
+
+        string Read(string sql, string path)
+        {
+            using var command = new SqliteCommand(sql, connection);
+            command.Parameters.AddWithValue("@path", path);
+            return (string)command.ExecuteScalar()!;
+        }
+    }
+
     private static long ReadSupportedSchema(SqliteConnection connection)
     {
         using var version = new SqliteCommand("PRAGMA user_version", connection);
@@ -215,7 +286,7 @@ public class ZigstoryPredictor : ICommandPredictor, IDisposable
     }
 
     private static List<string> QuerySuggestions(
-        SqliteConnection connection, string input, CancellationToken cancellationToken, long schema)
+        SqliteConnection connection, string input, CancellationToken cancellationToken, long schema, ContextIds? context = null)
     {
         var results = new List<string>(5);
         var pattern = input.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%";
@@ -227,10 +298,18 @@ public class ZigstoryPredictor : ICommandPredictor, IDisposable
         if (candidates == 0) return results;
         // Broad prefixes favor the rank index; selective prefixes favor the text index.
         using var command = new SqliteCommand(
-            schema == 3
+            context is not null
+                ? (candidates < CandidateLimit ? ContextPredictionQuery : ContextRankedQuery)
+                : schema == 3
                 ? (candidates < CandidateLimit ? CatalogPredictionQuery : CatalogRankedQuery)
                 : (candidates < CandidateLimit ? PredictionQuery : RankedPredictionQuery), connection);
         command.Parameters.AddWithValue("@pattern", pattern);
+        if (context is not null)
+        {
+            command.Parameters.AddWithValue("@directories", context.Directories);
+            command.Parameters.AddWithValue("@repository", context.Repository);
+            if (candidates >= CandidateLimit) command.Parameters.AddWithValue("@limit", CandidateLimit);
+        }
         using var reader = command.ExecuteReader();
         while (reader.Read())
         {
@@ -255,6 +334,7 @@ public class ZigstoryPredictor : ICommandPredictor, IDisposable
             _cacheConnection = null;
             _cacheDataVersion = null;
             _cacheSchemaVersion = null;
+            _contextIds = null;
             _dbManager.Dispose();
         }
         finally

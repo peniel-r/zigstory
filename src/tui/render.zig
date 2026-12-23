@@ -1,6 +1,7 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const scrolling = @import("scrolling.zig");
+const catalog = @import("zigstory").catalog;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Color Palette (Dracula-inspired theme)
@@ -370,7 +371,13 @@ pub fn statusText(
         "";
     const filter = filter_mode orelse "Global";
     if (is_searching) {
-        return std.fmt.allocPrint(allocator, " Search: {s}| ({d} results) {s} | [FILTER: {s}]", .{ query, result_count, selected, filter });
+        // A multiline prompt can supply the query; keep it on the status row.
+        const shown = try allocator.dupe(u8, query);
+        defer allocator.free(shown);
+        for (shown) |*byte| if (std.ascii.isControl(byte.*)) {
+            byte.* = ' ';
+        };
+        return std.fmt.allocPrint(allocator, " Search: {s}| ({d} results) {s} | [FILTER: {s}]", .{ shown, result_count, selected, filter });
     }
     return std.fmt.allocPrint(allocator, " {d} commands | {d}/{d} | Type to search {s} | [FILTER: {s}]", .{
         total_count,
@@ -379,6 +386,107 @@ pub fn statusText(
         selected,
         filter,
     });
+}
+
+/// Replaces the status row with a prompt or notice. Text must outlive the frame.
+pub fn renderMessage(win: vaxis.Window, text: []const u8) void {
+    const style = vaxis.Style{ .fg = colors.fg_highlight, .bg = colors.bg_primary, .bold = true };
+    fillRowBackground(win, 1, style);
+    _ = win.printSegment(.{ .text = prefixByCells(win, text, win.width), .style = style }, .{ .row_offset = 1, .wrap = .none });
+}
+
+/// Returns text that is safe to draw: control characters become visible symbols,
+/// and characters that reorder text (which can disguise a command) are replaced.
+/// Newlines are kept.
+fn visibleText(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var result: std.ArrayListUnmanaged(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 0;
+        const codepoint = if (len == 0 or i + len > text.len) null else std.unicode.utf8Decode(text[i..][0..len]) catch null;
+        const bytes = if (codepoint == null) text[i..][0..1] else text[i..][0..len];
+        i += bytes.len;
+        const c = codepoint orelse 0xFFFD;
+        const shown: u21 = switch (c) {
+            '\n' => '\n',
+            '\r' => if (i < text.len and text[i] == '\n') continue else 0x240D,
+            '\t' => {
+                try result.appendSlice(allocator, "    ");
+                continue;
+            },
+            0...8, 11, 12, 14...0x1F => 0x2400 + c,
+            0x7F => 0x2421,
+            0x80...0x9F, 0x202A...0x202E, 0x2066...0x2069 => 0xFFFD,
+            else => c,
+        };
+        var buffer: [4]u8 = undefined;
+        const encoded = std.unicode.utf8Encode(shown, &buffer) catch unreachable;
+        try result.appendSlice(allocator, buffer[0..encoded]);
+    }
+    return result.items;
+}
+
+fn appendWrapped(allocator: std.mem.Allocator, win: vaxis.Window, lines: *std.ArrayListUnmanaged([]const u8), text: []const u8) !void {
+    const width = @max(win.width -| 2, 1);
+    var iter = vaxis.unicode.graphemeIterator(text);
+    var start: usize = 0;
+    var cells: usize = 0;
+    while (iter.next()) |grapheme| {
+        const bytes = grapheme.bytes(text);
+        if (std.mem.eql(u8, bytes, "\n")) {
+            try lines.append(allocator, text[start..grapheme.start]);
+            start = grapheme.start + bytes.len;
+            cells = 0;
+            continue;
+        }
+        const grapheme_cells = win.gwidth(bytes);
+        if (cells + grapheme_cells > width and grapheme.start > start) {
+            try lines.append(allocator, text[start..grapheme.start]);
+            start = grapheme.start;
+            cells = 0;
+        }
+        cells += grapheme_cells;
+    }
+    try lines.append(allocator, text[start..]);
+}
+
+/// Draws the full command and its metadata below the status row. Returns the
+/// scroll position clamped to the content.
+pub fn renderPreview(win: vaxis.Window, allocator: std.mem.Allocator, details: catalog.EventDetails, requested_scroll: usize) !usize {
+    const title_style = vaxis.Style{ .fg = colors.fg_directory, .bg = colors.bg_primary };
+    const text_style = vaxis.Style{ .fg = colors.fg_primary, .bg = colors.bg_primary };
+    var metadata: std.Io.Writer.Allocating = .init(allocator);
+    const w = &metadata.writer;
+    try w.print("Execution:  {d} (this command ran {d} time(s))\n", .{ details.id, details.executions });
+    try w.print("Time:       {s}\n", .{if (details.time.len > 0) details.time else "unknown"});
+    try w.print("Directory:  {s}\n", .{try visibleLine(allocator, details.cwd)});
+    if (details.exit_code) |code| try w.print("Exit code:  {d}\n", .{code}) else try w.writeAll("Exit code:  unknown\n");
+    if (details.duration_ms) |ms| try w.print("Duration:   {d} ms\n", .{ms}) else try w.writeAll("Duration:   unknown\n");
+    try w.print("Host:       {s}\n", .{try visibleLine(allocator, details.hostname)});
+    try w.print("Session:    {s}\n", .{try visibleLine(allocator, details.session_id)});
+
+    var lines: std.ArrayListUnmanaged([]const u8) = .empty;
+    try appendWrapped(allocator, win, &lines, metadata.written());
+    const command_start = lines.items.len;
+    try appendWrapped(allocator, win, &lines, try visibleText(allocator, details.cmd));
+    if (details.truncated()) try lines.append(allocator, "[... command truncated in this preview]");
+
+    const rows: usize = win.height -| 3;
+    const scroll = @min(requested_scroll, lines.items.len -| rows);
+    for (lines.items[scroll..][0..@min(rows, lines.items.len - scroll)], 0..) |line, i| {
+        const style = if (scroll + i < command_start) title_style else text_style;
+        _ = win.printSegment(.{ .text = line, .style = style }, .{ .row_offset = @intCast(2 + i), .col_offset = 1, .wrap = .none });
+    }
+    const help = " Tab/Esc Close   Up/Down Scroll   Enter Select   Ctrl+D Delete   Ctrl+C Exit";
+    const help_row: u16 = win.height -| 1;
+    fillRowBackground(win, help_row, .{ .bg = colors.bg_primary });
+    _ = win.printSegment(.{ .text = prefixByCells(win, help, win.width), .style = .{ .fg = colors.fg_highlight, .bg = colors.bg_primary } }, .{ .row_offset = help_row, .wrap = .none });
+    return scroll;
+}
+
+fn visibleLine(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+    const line = try visibleText(allocator, text);
+    return std.mem.replaceOwned(u8, allocator, line, "\n", " ");
 }
 
 pub fn renderHelpBar(win: vaxis.Window) void {
@@ -404,11 +512,13 @@ pub fn renderHelpBar(win: vaxis.Window) void {
         .{ .key = "↑/↓", .desc = " Nav  " },
         .{ .key = "Enter", .desc = " Select&Copy  " },
         .{ .key = "S+Space", .desc = " Toggle Sel " },
+        .{ .key = "Tab", .desc = " Preview  " },
         .{ .key = "Ctrl+C", .desc = " Exit  " },
+        .{ .key = "^F ^S ^T ^E ^O", .desc = " Dir/Status/Time/Session/Host  " },
+        .{ .key = "^D", .desc = " Delete  " },
         .{ .key = "PgUp/Dn", .desc = " Page  " },
         .{ .key = "Home/End", .desc = " Jump  " },
         .{ .key = "Ctrl+U", .desc = " Clear  " },
-        .{ .key = "Ctrl+F", .desc = " Toggle Filter  " },
         .{ .key = "", .desc = "Type to search" },
     };
 

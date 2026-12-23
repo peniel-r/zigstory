@@ -211,6 +211,9 @@ try {
     function Global:Start-Process {
         param($FilePath, [string[]]$ArgumentList, [switch]$Wait, [switch]$NoNewWindow)
         $script:selectionArguments = $ArgumentList
+        $queryIndex = [Array]::IndexOf($ArgumentList, '--query-file')
+        $script:queryPath = if ($queryIndex -ge 0) { $ArgumentList[$queryIndex + 1] }
+        $script:queryText = if ($script:queryPath) { [IO.File]::ReadAllText($script:queryPath.Trim('"')) }
         [IO.File]::WriteAllText($ArgumentList[2].Trim('"'), $script:simulatedSelection, [Text.UTF8Encoding]::new($false))
     }
     function Global:Get-Clipboard { throw 'Selections must not read the clipboard' }
@@ -222,9 +225,18 @@ try {
         Assert-True ($script:selectionArguments[0] -eq 'search' -and $script:selectionArguments[1] -eq '--output' -and
             $script:selectionArguments[2] -match '^".+"$') 'Selection file paths are quoted for Start-Process'
         Assert-True (-not [IO.File]::Exists($script:selectionArguments[2].Trim('"'))) 'Selection files are deleted after reading'
+        Assert-True ($null -eq $script:queryPath -and $script:selectionArguments[3] -eq '--session' -and
+            $script:selectionArguments[4] -eq $Global:ZigstorySessionId) 'Ctrl+R passes the shell session and no query for an empty line'
+        $typed = "git commit -m `"it's`" `u{e9}`n  --amend "
+        $null = Invoke-ZigstorySelection 'search' -Query $typed
+        Assert-True ($script:queryText -ceq $typed -and $script:queryPath -match '^".+"$' -and
+            ($script:selectionArguments -join ' ') -notmatch 'commit') 'Ctrl+R passes typed text through a private file, not process arguments'
+        Assert-True (-not [IO.File]::Exists($script:queryPath.Trim('"'))) 'Query files are deleted after the search'
+        $null = Invoke-ZigstorySelection 'search' -Query "  `t"
+        Assert-True ($null -eq $script:queryPath) 'Blank lines start an unfiltered search'
         $script:simulatedSelection = ''
         Assert-True ($null -eq (Invoke-ZigstorySelection 'fzf')) 'Cancelled selections insert nothing'
-        Assert-True ($script:selectionArguments[0] -eq 'fzf') 'Ctrl+F uses the same private selection file'
+        Assert-True ($script:selectionArguments[0] -eq 'fzf' -and $script:selectionArguments.Count -eq 3) 'Ctrl+F uses the same private selection file'
     } finally {
         Remove-Item -Path Function:\Start-Process, Function:\Get-Clipboard, Function:\Set-Clipboard -ErrorAction SilentlyContinue
     }

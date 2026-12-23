@@ -58,12 +58,13 @@ fn writeEntries(w: *std.Io.Writer, db: *sqlite.Db, requested_count: usize, alloc
     const show_count = @min(requested_count, @as(usize, @intCast(total_count)));
 
     // Query for last N entries ordered by timestamp
-    const query = "SELECT cmd, cwd, exit_code, duration_ms, timestamp FROM history ORDER BY timestamp DESC, id DESC LIMIT ?";
+    const query = "SELECT id, cmd, cwd, exit_code, duration_ms, timestamp FROM history ORDER BY timestamp DESC, id DESC LIMIT ?";
 
     var stmt = try db.prepare(query);
     defer stmt.deinit();
 
     const QueryRow = struct {
+        id: i64,
         cmd: []const u8,
         cwd: []const u8,
         exit_code: i32,
@@ -101,7 +102,7 @@ fn writeEntries(w: *std.Io.Writer, db: *sqlite.Db, requested_count: usize, alloc
         try w.print("\n{}. {s}\n", .{ display_index, cmd_display });
         try w.print("   Dir: {s}\n", .{row.cwd});
         try w.print("   Exit: {} | Duration: {s}\n", .{ row.exit_code, duration_str });
-        try w.print("   Time: {s}\n", .{timestamp_str});
+        try w.print("   Time: {s} | ID: {d}\n", .{ timestamp_str, row.id });
 
         index += 1;
     }

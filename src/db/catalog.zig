@@ -1,5 +1,6 @@
 //! Schema-3 normalized catalog and exponential frecency.
 const std = @import("std");
+const builtin = @import("builtin");
 const sqlite = @import("sqlite");
 const recording = @import("record.zig");
 
@@ -225,6 +226,138 @@ pub fn repair(db: *sqlite.Db) !void {
     if (try integer(db, "SELECT COUNT(*) FROM pragma_foreign_key_check", .{}) != 0) return error.CatalogIntegrityError;
     try exec(db, "COMMIT");
 }
+
+pub const DeleteTarget = enum { execution, command };
+
+fn optionalInteger(db: *sqlite.Db, comptime sql: []const u8, values: anytype) !?i64 {
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    var rows = try stmt.iterator(i64, values);
+    return rows.next(.{});
+}
+
+/// Permanently deletes one execution, or every execution of that execution's exact
+/// command, and repairs only the affected summaries. Other identities stay stable.
+/// Returns the number of deleted executions, or null when the event does not exist.
+pub fn deleteHistory(db: *sqlite.Db, event_id: i64, target: DeleteTarget) !?i64 {
+    try registerAggregates(db);
+    // Deletion is used to remove secrets: overwrite freed content instead of leaving
+    // it in free pages.
+    try exec(db, "PRAGMA secure_delete=ON");
+    try exec(db, "BEGIN IMMEDIATE");
+    const deleted = blk: {
+        errdefer recording.rollback(db);
+        try checkSchema(db);
+        const command = (try optionalInteger(db, "SELECT command_id FROM history_events WHERE id=?", .{event_id})) orelse {
+            recording.rollback(db);
+            return null;
+        };
+        switch (target) {
+            .execution => try db.exec("DELETE FROM history_events WHERE id=?", .{}, .{event_id}),
+            .command => try db.exec("DELETE FROM history_events WHERE command_id=?", .{}, .{command}),
+        }
+        const count: i64 = sqlite.c.sqlite3_changes(db.db);
+        try db.exec("DELETE FROM command_locations WHERE command_id=?", .{}, .{command});
+        if (try integer(db, "SELECT COUNT(*) FROM history_events WHERE command_id=?", .{command}) == 0) {
+            try db.exec("DELETE FROM commands WHERE id=?", .{}, .{command});
+            // An FTS delete only adds a tombstone; rebuilding drops the old terms.
+            try exec(db, "INSERT INTO commands_fts(commands_fts) VALUES('rebuild')");
+        } else {
+            try db.exec(
+                \\INSERT INTO command_locations SELECT command_id,directory_id,MAX(timestamp),zs_catalog_latest(id,timestamp)
+                \\ FROM history_events WHERE command_id=? GROUP BY command_id,directory_id
+            , .{}, .{command});
+            try db.exec(
+                \\UPDATE commands SET
+                \\ frequency=(SELECT COUNT(*) FROM history_events WHERE command_id=commands.id),
+                \\ success_count=(SELECT COUNT(*) FROM history_events WHERE command_id=commands.id AND exit_code=0),
+                \\ last_used=(SELECT MAX(timestamp) FROM history_events WHERE command_id=commands.id),
+                \\ latest_history_id=(SELECT zs_catalog_latest(id,timestamp) FROM history_events WHERE command_id=commands.id),
+                \\ score_key=(SELECT zs_catalog_decay(timestamp) FROM history_events WHERE command_id=commands.id)
+                \\ WHERE id=?
+            , .{}, .{command});
+        }
+        try exec(db, "DELETE FROM directories WHERE NOT EXISTS(SELECT 1 FROM history_events WHERE directory_id=directories.id)");
+        try exec(db, "COMMIT");
+        break :blk count;
+    };
+    // Old page images also live in the WAL. Another open reader can postpone this;
+    // the deletion itself is already committed.
+    exec(db, "PRAGMA wal_checkpoint(TRUNCATE)") catch {};
+    return deleted;
+}
+
+const max_detail_characters = 65536;
+
+pub const EventDetails = struct {
+    id: i64,
+    /// At most `max_detail_characters`; `cmd_length` is the full character count.
+    cmd: []const u8,
+    cmd_length: i64,
+    cwd: []const u8,
+    exit_code: ?i64,
+    duration_ms: ?i64,
+    /// Local date and time, or empty when unknown.
+    time: []const u8,
+    executions: i64,
+    session_id: []const u8,
+    hostname: []const u8,
+
+    pub fn truncated(self: EventDetails) bool {
+        return self.cmd_length > max_detail_characters;
+    }
+};
+
+/// Caller owns the row strings through an arena.
+pub fn eventDetails(db: *sqlite.Db, event_id: i64, arena: std.mem.Allocator) !?EventDetails {
+    var stmt = try db.prepare(std.fmt.comptimePrint(
+        \\SELECT e.id,substr(c.cmd,1,{d}),length(c.cmd),d.cwd,e.exit_code,e.duration_ms,
+        \\ COALESCE(strftime('%Y-%m-%d %H:%M:%S',e.timestamp,'unixepoch','localtime'),''),
+        \\ c.frequency,COALESCE(e.session_id,''),COALESCE(e.hostname,'')
+        \\ FROM history_events e JOIN commands c ON c.id=e.command_id JOIN directories d ON d.id=e.directory_id WHERE e.id=?
+    , .{max_detail_characters}));
+    defer stmt.deinit();
+    var rows = try stmt.iterator(EventDetails, .{event_id});
+    return rows.nextAlloc(arena, .{});
+}
+
+pub const Status = enum(i64) { any, success, failure };
+
+/// Execution-metadata filters. Unset fields do not restrict results.
+pub const EventFilter = struct {
+    /// Exact recorded directory.
+    directory: ?[]const u8 = null,
+    /// Repository root: matches the root and everything below it.
+    repository: ?[]const u8 = null,
+    session: ?[]const u8 = null,
+    hostname: ?[]const u8 = null,
+    /// Unknown exit codes are neither successes nor failures.
+    status: Status = .any,
+    since: ?i64 = null,
+
+    /// Directory-only filtering uses the faster catalog location index.
+    pub fn needsEvents(self: EventFilter) bool {
+        return self.repository != null or self.session != null or self.hostname != null or
+            self.status != .any or self.since != null;
+    }
+
+    /// Values for parameters ?1 to ?6 of `event_filter_sql`.
+    pub fn values(self: EventFilter) struct { ?[]const u8, ?[]const u8, ?[]const u8, ?[]const u8, i64, ?i64 } {
+        const repository = if (self.repository) |root| std.mem.trimEnd(u8, root, "/\\") else null;
+        return .{ self.directory, repository, self.session, self.hostname, @backingInt(self.status), self.since };
+    }
+};
+
+const path_collation = if (builtin.os.tag == .windows) " COLLATE NOCASE" else "";
+
+/// Condition over `history_events AS e`.
+pub const event_filter_sql =
+    "(?1 IS NULL OR e.directory_id=(SELECT id FROM directories WHERE cwd=?1 COLLATE BINARY))" ++
+    " AND (?2 IS NULL OR e.directory_id IN (SELECT id FROM directories WHERE cwd=?2" ++ path_collation ++
+    " OR (substr(cwd,1,length(?2))=?2" ++ path_collation ++ " AND substr(cwd,length(?2)+1,1) IN ('/','\\'))))" ++
+    " AND (?3 IS NULL OR e.session_id=?3) AND (?4 IS NULL OR e.hostname=?4)" ++
+    " AND (?5=0 OR (?5=1 AND e.exit_code=0) OR (?5=2 AND e.exit_code<>0))" ++
+    " AND (?6 IS NULL OR e.timestamp>=?6)";
 
 /// Literal candidate selection. Final LIKE uses exactly the current ASCII-folding
 /// and escaping rules; FTS never gets to broaden Unicode/wildcard semantics.

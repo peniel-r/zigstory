@@ -71,6 +71,9 @@ recorded live, `search`/`fzf --output` parsing and writing, and UTF-8-safe repor
 truncation; TUI tests cover status text with long queries and selections.
 JSON regressions exercise the explicit maintenance command, ASCII-escaped `perf`
 JSON, and UTF-8 `stats`/`list` reports on stdout with local-time hourly buckets.
+Metadata filters, deletion (including that deleted text is gone from the database and
+WAL files), previews and initial queries are covered by Core and TUI tests; the
+`--schema3-check` predictor suite covers directory and repository ranking.
 Recording tests run real asynchronous importers against isolated history, covering
 launch, import, database-startup and post-commit cleanup failures,
 retry/deduplication, shell exit before import completes, 64-bit duration,
@@ -189,7 +192,9 @@ timings and real output, type a query, and cancel without selecting a command.
 They then select a command with Enter and verify it is written to a `--output`
 file (replacing stale contents, with a space in the path), and run `stats` on
 code pages 437 and 65001 to verify UTF-8 text and bars render and the console
-code page is restored.
+code page is restored. The last scenario starts a real PowerShell prompt with the
+profile loaded, presses Ctrl+R on a partly typed line, and verifies that Enter
+replaces the line and that cancelling keeps its text and cursor.
 An attached helper opens read/write console handles explicitly so a redirected
 test runner's handles cannot leak into the TUI. Reports contain aggregate timings
 only. This covers the Windows console path, not display composition or physical
@@ -224,6 +229,7 @@ complete local dependency/build/publish/package pipeline; outputs go to ignored
 | T18 | `perf --format text` | Explicit text format |
 | T19 | `recalc-rank` post-bulk | Ranks rebuilt after mass inserts |
 | T20 | DB introspection | sqlite3 row counts, FTS5 index health |
+| T21 | `delete` | Dry run, one execution, every execution, missing IDs |
 
 ## Isolation
 

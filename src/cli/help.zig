@@ -18,7 +18,8 @@ pub fn printHelp() void {
         \\    search      Launch interactive TUI search interface
         \\    fzf         Launch fzf-based search (requires fzf installed)
         \\    import      Import existing PowerShell history
-        \\    list        List recent commands
+        \\    list        List recent commands and their execution IDs
+        \\    delete      Permanently delete executions from history
         \\    stats       Display history statistics
         \\    perf        Display performance metrics for directory
         \\    recalc-rank Compatibility alias for catalog/search-index repair
@@ -60,8 +61,14 @@ pub fn printHelp() void {
         \\      Up/Down       Navigate up/down (also Ctrl+P/Ctrl+N)
         \\      Page Up/Down  Scroll by page
         \\      Ctrl+K/J      Page up/down (vim-style)
-        \\      Ctrl+F        Toggle global/current-directory filtering
-        \\      Ctrl+U        Clear query while preserving directory filtering
+        \\      Tab           Preview the full command and its details
+        \\      Ctrl+F        Cycle global/current-directory/repository scope
+        \\      Ctrl+S        Cycle any/succeeded/failed
+        \\      Ctrl+T        Cycle any time/last 24 hours/7 days/30 days
+        \\      Ctrl+E        Only this shell session (from Ctrl+R or zs)
+        \\      Ctrl+O        Only this host
+        \\      Ctrl+D        Delete permanently, after confirmation
+        \\      Ctrl+U        Clear query while preserving filters
         \\      :q            Quit command (from an empty search query)
         \\      Enter         Select command and exit
         \\      Ctrl+C        Exit without selection
@@ -273,6 +280,8 @@ pub fn printCommandHelp(command: []const u8) void {
         printImportHelp();
     } else if (std.mem.eql(u8, command, "list")) {
         printListHelp();
+    } else if (std.mem.eql(u8, command, "delete")) {
+        printDeleteHelp();
     } else if (std.mem.eql(u8, command, "stats")) {
         printStatsHelp();
     } else if (std.mem.eql(u8, command, "perf")) {
@@ -312,6 +321,33 @@ fn printAddHelp() void {
     std.debug.print("{s}", .{help_text});
 }
 
+fn printDeleteHelp() void {
+    const help_text =
+        \\
+        \\zigstory delete - Permanently delete executions from history
+        \\
+        \\USAGE:
+        \\    zigstory delete --id <ID> [--all] [--yes]
+        \\
+        \\OPTIONS:
+        \\    --id <ID>                Execution ID, as shown by 'zigstory list'
+        \\    --all                    Delete every execution of the same exact command
+        \\    --yes                    Delete; without it, only report what would be deleted
+        \\
+        \\DESCRIPTION:
+        \\    There is no undo. Statistics, predictions and the search index are updated
+        \\    together. Copies outside the database are not touched: PSReadLine's history
+        \\    file, failed recordings in .zigstory\pending, and upgrade backups.
+        \\
+        \\EXAMPLES:
+        \\    zigstory delete --id 1234
+        \\    zigstory delete --id 1234 --all --yes
+        \\
+        \\
+    ;
+    std.debug.print("{s}", .{help_text});
+}
+
 fn printSearchHelp() void {
     const help_text =
         \\
@@ -323,6 +359,8 @@ fn printSearchHelp() void {
         \\OPTIONS:
         \\    -o, --output <PATH>      Write the selection to a file instead of printing and
         \\                             copying it; the file is left empty when cancelled
+        \\        --query-file <PATH>  Start with the text in this file as the query
+        \\        --session <ID>       Session used by the Ctrl+E filter
         \\
         \\DESCRIPTION:
         \\    Launches an interactive Terminal User Interface for searching and selecting
@@ -333,8 +371,14 @@ fn printSearchHelp() void {
         \\    ↑/↓ or Ctrl+P/Ctrl+N     Navigate up/down
         \\    Page Up/Down             Scroll by page
         \\    Ctrl+K/J                 Page up/down (vim-style)
-        \\    Ctrl+F                   Toggle global/current-directory filtering
-        \\    Ctrl+U                   Clear query while preserving directory filtering
+        \\    Tab                      Preview the full command and its details
+        \\    Ctrl+F                   Cycle global/current-directory/repository scope
+        \\    Ctrl+S                   Cycle any/succeeded/failed
+        \\    Ctrl+T                   Cycle any time/last 24 hours/7 days/30 days
+        \\    Ctrl+E                   Only this shell session (from Ctrl+R or zs)
+        \\    Ctrl+O                   Only this host
+        \\    Ctrl+D                   Delete permanently, after confirmation
+        \\    Ctrl+U                   Clear query while preserving filters
         \\    :q                       Quit command (from an empty search query)
         \\    Enter                    Select command and exit
         \\    Ctrl+C                   Exit without selection

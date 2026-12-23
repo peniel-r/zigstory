@@ -7,6 +7,52 @@ const render = @import("render.zig");
 const navigation = @import("navigation.zig");
 const directory_filter = @import("directory_filter.zig");
 const timing = @import("timing.zig");
+const catalog = @import("zigstory").catalog;
+
+/// Where the search was started from. Strings must outlive the search.
+pub const Context = struct {
+    current_dir: ?[]const u8 = null,
+    repository: ?[]const u8 = null,
+    session: ?[]const u8 = null,
+    hostname: ?[]const u8 = null,
+    initial_query: ?[]const u8 = null,
+};
+
+const TimeRange = enum {
+    any,
+    day,
+    week,
+    month,
+
+    fn label(self: TimeRange) []const u8 {
+        return switch (self) {
+            .any => "",
+            .day => ", Last 24h",
+            .week => ", Last 7d",
+            .month => ", Last 30d",
+        };
+    }
+
+    fn since(self: TimeRange, now: i64) ?i64 {
+        const days: i64 = switch (self) {
+            .any => return null,
+            .day => 1,
+            .week => 7,
+            .month => 30,
+        };
+        return now - days * 86400;
+    }
+};
+
+const Preview = struct {
+    arena: std.heap.ArenaAllocator,
+    details: catalog.EventDetails,
+    scroll: usize = 0,
+    /// The next key answers the delete prompt.
+    confirming: bool = false,
+    /// Opened by the delete key, so cancelling returns to the results.
+    delete_only: bool = false,
+};
 
 /// Custom panic handler for proper terminal cleanup
 pub const panic = vaxis.panic_handler;
@@ -51,12 +97,19 @@ const TuiApp = struct {
     draw_dirty: bool = true,
     metrics: ?*timing.Metrics = null,
 
+    context: Context = .{},
+    time_range: TimeRange = .any,
+    preview: ?Preview = null,
+    /// One-off message on the status row, shown until the next key.
+    notice_buffer: [96]u8 = undefined,
+    notice_len: usize = 0,
+
     // Vim-like command mode
     command_mode: bool = false,
     command_buffer: std.ArrayListUnmanaged(u8) = .empty,
 
     /// Initialize TUI application
-    pub fn init(self: *TuiApp, allocator: std.mem.Allocator, db: *sqlite.Db, current_dir: ?[]const u8, io: std.Io, environ_map: *std.process.Environ.Map) !void {
+    pub fn init(self: *TuiApp, allocator: std.mem.Allocator, db: *sqlite.Db, context: Context, io: std.Io, environ_map: *std.process.Environ.Map) !void {
         // The writer borrows buffer; the input loop borrows tty and vx.
         // Initialize in place and do not move the app after this point.
         self.* = .{
@@ -70,6 +123,7 @@ const TuiApp = struct {
             .db = db,
             .scroll_state = .{},
             .search_state = search_logic.SearchState.init(allocator),
+            .context = context,
         };
         errdefer self.arena.deinit();
         errdefer self.search_state.deinit(allocator);
@@ -92,7 +146,10 @@ const TuiApp = struct {
         };
 
         // Set current directory for filtering
-        self.search_state.filter_state = directory_filter.DirectoryFilterState.init(current_dir);
+        self.search_state.filter_state = directory_filter.DirectoryFilterState.init(context.current_dir);
+        self.search_state.filter_state.repository = context.repository;
+
+        if (context.initial_query) |query| try self.search_state.query.appendSlice(allocator, query);
 
         self.search_dirty = true;
         try self.flushSearch();
@@ -160,10 +217,157 @@ const TuiApp = struct {
         if (!self.search_dirty) return;
         self.scroll_state.scroll_position = 0;
         self.selected_index = 0;
+        self.search_state.event_filter.since = self.time_range.since(std.Io.Timestamp.now(self.io, .real).toSeconds());
         try self.search_state.loadPage(self.db, self.pageSize(), 0, true);
         self.scroll_state.total_count = self.search_state.total_count;
         self.search_dirty = false;
         self.draw_dirty = true;
+    }
+
+    fn notify(self: *TuiApp, comptime format: []const u8, args: anytype) void {
+        const text = std.fmt.bufPrint(&self.notice_buffer, format, args) catch return;
+        self.notice_len = text.len;
+        self.draw_dirty = true;
+    }
+
+    fn selectedEntry(self: *TuiApp) !?scrolling.HistoryEntry {
+        try self.flushSearch();
+        return navigation.getSelectedCommandEntry(self.search_state.results, self.selected_index, self.search_state.results_offset);
+    }
+
+    fn openPreview(self: *TuiApp, for_delete: bool) !void {
+        const entry = (try self.selectedEntry()) orelse return;
+        if (!self.search_state.catalog_mode) return;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        errdefer arena.deinit();
+        const details = (try catalog.eventDetails(self.db, entry.id, arena.allocator())) orelse {
+            arena.deinit();
+            self.notify("This entry no longer exists", .{});
+            return self.reload();
+        };
+        self.preview = .{ .arena = arena, .details = details, .confirming = for_delete, .delete_only = for_delete };
+        self.draw_dirty = true;
+    }
+
+    fn closePreview(self: *TuiApp) void {
+        if (self.preview) |*preview| preview.arena.deinit();
+        self.preview = null;
+        self.draw_dirty = true;
+    }
+
+    /// Returns whether the key was consumed; Enter and Ctrl+C keep their usual meaning.
+    fn handlePreviewKey(self: *TuiApp, key: vaxis.Key) !bool {
+        const preview = &self.preview.?;
+        self.draw_dirty = true;
+        if (key.matches('c', .{ .ctrl = true })) return false;
+        if (preview.confirming) {
+            if (key.matches('e', .{})) {
+                try self.deletePreviewed(.execution);
+            } else if (key.matches('a', .{})) {
+                try self.deletePreviewed(.command);
+            } else if (preview.delete_only) {
+                self.closePreview();
+            } else preview.confirming = false;
+            return true;
+        }
+        if (key.matches(vaxis.Key.enter, .{})) {
+            self.closePreview();
+            return false;
+        }
+        if (key.matches(vaxis.Key.tab, .{}) or key.matches(vaxis.Key.escape, .{})) {
+            self.closePreview();
+        } else if (key.matches('d', .{ .ctrl = true })) {
+            preview.confirming = true;
+        } else if (key.matches(vaxis.Key.up, .{})) {
+            preview.scroll -|= 1;
+        } else if (key.matches(vaxis.Key.down, .{})) {
+            preview.scroll += 1; // Clamped to the content when drawn.
+        } else if (key.matches(vaxis.Key.page_up, .{})) {
+            preview.scroll -|= self.scroll_state.visible_rows;
+        } else if (key.matches(vaxis.Key.page_down, .{})) {
+            preview.scroll += self.scroll_state.visible_rows;
+        }
+        return true;
+    }
+
+    fn deletePreviewed(self: *TuiApp, target: catalog.DeleteTarget) !void {
+        const id = self.preview.?.details.id;
+        // Compare against the complete command; preview text may be truncated.
+        const cmd = if (try self.selectedEntry()) |entry| try self.allocator.dupe(u8, entry.cmd) else null;
+        defer if (cmd) |text| self.allocator.free(text);
+        self.closePreview();
+        const deleted = catalog.deleteHistory(self.db, id, target) catch |err| {
+            self.notify("Nothing deleted: {s}", .{@errorName(err)});
+            return;
+        };
+        var i: usize = self.selections.items.len;
+        while (i > 0) {
+            i -= 1;
+            const selected = self.selections.items[i];
+            const same = selected.id == id or (target == .command and cmd != null and std.mem.eql(u8, selected.cmd, cmd.?));
+            if (!same) continue;
+            self.allocator.free(selected.cmd);
+            self.allocator.free(selected.cwd);
+            _ = self.selections.orderedRemove(i);
+        }
+        self.notify("Deleted {d} execution(s) permanently", .{deleted orelse 0});
+        try self.reload();
+    }
+
+    /// Refresh results in place, keeping the cursor near its current position.
+    fn reload(self: *TuiApp) !void {
+        try self.search_state.loadPage(self.db, self.pageSize(), self.scroll_state.scroll_position, true);
+        self.scroll_state.total_count = self.search_state.total_count;
+        self.selected_index = @min(self.selected_index, self.scroll_state.total_count -| 1);
+        if (self.selected_index < self.scroll_state.scroll_position or self.search_state.results.len == 0) {
+            self.scroll_state.scroll_position = self.selected_index -| (self.scroll_state.visible_rows -| 1);
+            try self.search_state.loadPage(self.db, self.pageSize(), self.scroll_state.scroll_position, false);
+        }
+        self.draw_dirty = true;
+    }
+
+    /// Handles keys that change metadata filters. Returns whether the key was consumed.
+    fn handleFilterKey(self: *TuiApp, key: vaxis.Key) bool {
+        const filter = &self.search_state.event_filter;
+        if (key.matches('s', .{ .ctrl = true })) {
+            filter.status = switch (filter.status) {
+                .any => .success,
+                .success => .failure,
+                .failure => .any,
+            };
+        } else if (key.matches('t', .{ .ctrl = true })) {
+            self.time_range = switch (self.time_range) {
+                .any => .day,
+                .day => .week,
+                .week => .month,
+                .month => .any,
+            };
+        } else if (key.matches('e', .{ .ctrl = true })) {
+            if (self.context.session == null) {
+                self.notify("Session filter needs a search started with Ctrl+R or zs", .{});
+                return true;
+            }
+            filter.session = if (filter.session == null) self.context.session else null;
+        } else if (key.matches('o', .{ .ctrl = true })) {
+            filter.hostname = if (filter.hostname == null) self.context.hostname else null;
+        } else return false;
+        self.search_dirty = true;
+        return true;
+    }
+
+    fn filterLabel(self: *const TuiApp, allocator: std.mem.Allocator) ![]const u8 {
+        const filter = self.search_state.event_filter;
+        return std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}", .{
+            self.search_state.filter_state.mode.toString(),
+            switch (filter.status) {
+                .any => "",
+                .success => ", Succeeded",
+                .failure => ", Failed",
+            },
+            self.time_range.label(),
+            if (filter.session != null) ", This session" else "",
+            if (filter.hostname != null) ", This host" else "",
+        });
     }
 
     fn pageSize(self: *TuiApp) usize {
@@ -199,8 +403,7 @@ const TuiApp = struct {
             };
             try self.selections.append(self.allocator, new_entry);
         } else {
-            // TODO: Show flash message or visual feedback that limit is reached
-            // For now, simpler implementation: just do nothing
+            self.notify("Selection limit reached (5)", .{});
         }
     }
 
@@ -212,6 +415,12 @@ const TuiApp = struct {
         };
         switch (event) {
             .key_press => |key| {
+                if (self.notice_len > 0) {
+                    self.notice_len = 0;
+                    self.draw_dirty = true;
+                }
+                if (self.preview != null and try self.handlePreviewKey(key)) return;
+
                 // Handle command mode (vim-like ':q')
                 if (!self.command_mode and self.search_state.query.items.len == 0 and key.matches(':', .{})) {
                     self.command_mode = true;
@@ -285,6 +494,12 @@ const TuiApp = struct {
                     self.search_dirty = true;
                     return;
                 }
+
+                if (self.handleFilterKey(key)) return;
+
+                // Tab: Preview the full command; Ctrl+D: Delete it after confirmation
+                if (key.matches(vaxis.Key.tab, .{})) return self.openPreview(false);
+                if (key.matches('d', .{ .ctrl = true })) return self.openPreview(true);
 
                 // Handle text input for search
                 if (key.text) |text| {
@@ -433,7 +648,7 @@ const TuiApp = struct {
 
         // Render status/search bar (row 1)
         const search_query = self.search_state.query.items;
-        const filter_mode_str = self.search_state.filter_state.mode.toString();
+        const filter_mode_str = try self.filterLabel(allocator);
         const command_buf = self.command_buffer.items;
         try render.renderStatusBar(
             win,
@@ -448,6 +663,21 @@ const TuiApp = struct {
             self.command_mode,
             command_buf,
         );
+
+        if (self.preview) |*preview| {
+            preview.scroll = try render.renderPreview(win, allocator, preview.details, preview.scroll);
+            if (preview.confirming) {
+                render.renderMessage(win, try std.fmt.allocPrint(
+                    allocator,
+                    " DELETE permanently?  [e] this execution  [a] all {d} of this command  [any other key] cancel",
+                    .{preview.details.executions},
+                ));
+            }
+            return;
+        }
+        if (self.notice_len > 0) {
+            render.renderMessage(win, try std.fmt.allocPrint(allocator, " {s}", .{self.notice_buffer[0..self.notice_len]}));
+        }
 
         // Draw entries starting at row 2
         const start_row: u16 = 2;
@@ -498,6 +728,7 @@ const TuiApp = struct {
 
     /// Clean up resources
     pub fn deinit(self: *TuiApp) void {
+        self.closePreview();
         self.arena.deinit();
         self.search_state.deinit(self.allocator);
         for (self.selections.items) |item| {
@@ -507,18 +738,32 @@ const TuiApp = struct {
         self.selections.deinit(self.allocator);
         self.command_buffer.deinit(self.allocator);
         self.vx.deinit(self.allocator, self.tty.writer());
+        discardPendingInput(&self.tty);
         self.tty.deinit();
         self.* = undefined;
     }
 };
 
+/// On Windows, keys are queued as escape sequences while the TUI runs. Any left at
+/// exit, such as the release of Enter, would be typed into the shell's prompt.
+fn discardPendingInput(tty: *vaxis.Tty) void {
+    if (comptime @import("builtin").os.tag != .windows or !@hasField(vaxis.Tty, "initial_input_mode")) return;
+    // Stop encoding first, so that keys arriving after the flush are ordinary ones.
+    tty.writer().writeAll("\x1b[?9001l") catch {};
+    tty.writer().flush() catch {};
+    vaxis.Tty.setConsoleMode(tty.stdin, tty.initial_input_mode) catch {};
+    _ = FlushConsoleInputBuffer(tty.stdin);
+}
+
+extern "kernel32" fn FlushConsoleInputBuffer(hConsoleInput: std.os.windows.HANDLE) callconv(.winapi) std.os.windows.BOOL;
+
 /// Entry point for TUI search interface
-pub fn search(allocator: std.mem.Allocator, db: *sqlite.Db, current_dir: ?[]const u8, io: std.Io, environ_map: *std.process.Environ.Map, metrics: ?*timing.Metrics) !?[]const u8 {
+pub fn search(allocator: std.mem.Allocator, db: *sqlite.Db, context: Context, io: std.Io, environ_map: *std.process.Environ.Map, metrics: ?*timing.Metrics) !?[]const u8 {
     // The CLI's command-scoped arena cannot reclaim repeated search allocations.
     const app_allocator = std.heap.smp_allocator;
     var app: TuiApp = undefined;
     const init_start = if (metrics != null) std.Io.Timestamp.now(io, .awake) else undefined;
-    try app.init(app_allocator, db, current_dir, io, environ_map);
+    try app.init(app_allocator, db, context, io, environ_map);
     defer app.deinit();
     app.metrics = metrics;
     if (metrics) |value| value.terminal_init_ms = value.elapsed(init_start);
@@ -545,7 +790,7 @@ test "TUI initialization retains pointers to app-owned storage" {
     , .{}, .{});
 
     var app: TuiApp = undefined;
-    try app.init(allocator, &db, null, std.testing.io, &environ_map);
+    try app.init(allocator, &db, .{}, std.testing.io, &environ_map);
     defer app.deinit();
 
     try std.testing.expect(app.loop.tty == &app.tty);
@@ -573,7 +818,7 @@ test "TUI renders the initial frame without input or resize events" {
     try db.exec("INSERT INTO history VALUES (1, 'echo startup', 'C:\\', 0, 0, 0)", .{}, .{});
 
     var app: TuiApp = undefined;
-    try app.init(allocator, &db, null, std.testing.io, &environ_map);
+    try app.init(allocator, &db, .{}, std.testing.io, &environ_map);
     defer app.deinit();
 
     try std.testing.expectEqual(@as(u16, 0), app.vx.window().height);
@@ -647,7 +892,7 @@ test "directory filtering survives query clearing and updates the complete brows
     var db = try createNavigationTestDb(600);
     defer db.deinit();
     var app: TuiApp = undefined;
-    try app.init(allocator, &db, "local", std.testing.io, &environ_map);
+    try app.init(allocator, &db, .{ .current_dir = "local" }, std.testing.io, &environ_map);
     defer app.deinit();
     try app.handleEvent(.{ .key_press = .{ .codepoint = 'f', .mods = .{ .ctrl = true } } });
     try app.flushSearch();
@@ -720,7 +965,7 @@ test "Windows path colons remain searchable and empty-query command mode still q
     defer db.deinit();
     try db.exec("INSERT INTO history VALUES(2,'C:\\tools\\run','local',0,0,2)", .{}, .{});
     var app: TuiApp = undefined;
-    try app.init(allocator, &db, null, std.testing.io, &environ_map);
+    try app.init(allocator, &db, .{}, std.testing.io, &environ_map);
     defer app.deinit();
     try app.handleEvent(.{ .key_press = .{ .codepoint = 'C', .text = "C" } });
     try app.handleEvent(.{ .key_press = .{ .codepoint = ':', .text = ":" } });
@@ -744,7 +989,7 @@ test "large viewports and page navigation load complete pages" {
     var db = try createNavigationTestDb(1000);
     defer db.deinit();
     var app: TuiApp = undefined;
-    try app.init(allocator, &db, null, std.testing.io, &environ_map);
+    try app.init(allocator, &db, .{}, std.testing.io, &environ_map);
     defer app.deinit();
     var size = try app.tty.getWinsize();
     size.cols = 80;
@@ -768,7 +1013,7 @@ test "queued edits coalesce but Enter selects from the updated query" {
     var db = try createNavigationTestDb(300);
     defer db.deinit();
     var app: TuiApp = undefined;
-    try app.init(allocator, &db, null, std.testing.io, &environ_map);
+    try app.init(allocator, &db, .{}, std.testing.io, &environ_map);
     defer app.deinit();
     defer if (app.selected_command) |cmd| allocator.free(cmd);
     try app.handleEvent(.{ .key_press = .{ .codepoint = '0', .text = "000" } });
@@ -810,7 +1055,7 @@ test "ignored events and boundary navigation do not schedule redraws" {
     var db = try createNavigationTestDb(3);
     defer db.deinit();
     var app: TuiApp = undefined;
-    try app.init(allocator, &db, null, std.testing.io, &env);
+    try app.init(allocator, &db, .{}, std.testing.io, &env);
     defer app.deinit();
     app.draw_dirty = false;
     try app.handleEvent(.focus_in);
@@ -921,4 +1166,124 @@ test "search aggregate matches window ordering across filters, ties and negative
             for (state.results, 0..) |row, i| try std.testing.expectEqual(expected.items[offset + i], row.id);
         }
     }
+}
+
+fn createCatalogTestDb() !sqlite.Db {
+    var db = try @import("zigstory").db.initDb(":memory:");
+    errdefer db.deinit();
+    for ([_][]const u8{ "alpha\nsecond \x1b[2Jline", "beta", "beta" }, 1..) |cmd, i| {
+        _ = try catalog.record(&db, .{ .cmd = cmd, .cwd = "local", .exit_code = @intCast(i % 2), .duration_ms = 5, .session_id = "current", .hostname = "h", .timestamp = @intCast(i) });
+    }
+    return db;
+}
+
+fn rowText(app: *TuiApp, row: u16, buffer: []u8) []const u8 {
+    var len: usize = 0;
+    for (0..app.vx.window().width) |col| {
+        const grapheme = (app.vx.screen.readCell(@intCast(col), row) orelse break).char.grapheme;
+        if (len + grapheme.len > buffer.len) break;
+        @memcpy(buffer[len..][0..grapheme.len], grapheme);
+        len += grapheme.len;
+    }
+    return buffer[0..len];
+}
+
+fn screenContains(app: *TuiApp, text: []const u8) bool {
+    var buffer: [4096]u8 = undefined;
+    for (0..app.vx.window().height) |row| {
+        if (std.mem.indexOf(u8, rowText(app, @intCast(row), &buffer), text) != null) return true;
+    }
+    return false;
+}
+
+test "an initial query filters the first page and can be cleared" {
+    const allocator = std.testing.allocator;
+    var environ_map: std.process.Environ.Map = .init(allocator);
+    defer environ_map.deinit();
+    var db = try createCatalogTestDb();
+    defer db.deinit();
+    var app: TuiApp = undefined;
+    try app.init(allocator, &db, .{ .initial_query = "alpha\nsec" }, std.testing.io, &environ_map);
+    defer app.deinit();
+    try std.testing.expectEqual(@as(usize, 1), app.scroll_state.total_count);
+    try app.handleEvent(.{ .key_press = .{ .codepoint = 'u', .mods = .{ .ctrl = true } } });
+    try app.flushSearch();
+    try std.testing.expectEqual(@as(usize, 3), app.scroll_state.total_count);
+}
+
+test "filter keys restrict results and unavailable sessions are explained" {
+    const allocator = std.testing.allocator;
+    var environ_map: std.process.Environ.Map = .init(allocator);
+    defer environ_map.deinit();
+    var db = try createCatalogTestDb();
+    defer db.deinit();
+    var app: TuiApp = undefined;
+    try app.init(allocator, &db, .{}, std.testing.io, &environ_map);
+    defer app.deinit();
+    const status: vaxis.Key = .{ .codepoint = 's', .mods = .{ .ctrl = true } };
+    for ([_]usize{ 1, 2, 3 }) |expected| { // Succeeded, failed, any.
+        try app.handleEvent(.{ .key_press = status });
+        try app.flushSearch();
+        try std.testing.expectEqual(expected, app.scroll_state.total_count);
+    }
+    // The fixture's 1970 timestamps are outside every recent range.
+    try app.handleEvent(.{ .key_press = .{ .codepoint = 't', .mods = .{ .ctrl = true } } });
+    try app.flushSearch();
+    try std.testing.expectEqual(@as(usize, 0), app.scroll_state.total_count);
+    const session: vaxis.Key = .{ .codepoint = 'e', .mods = .{ .ctrl = true } };
+    try app.handleEvent(.{ .key_press = session });
+    try std.testing.expect(app.notice_len > 0 and app.search_state.event_filter.session == null);
+    app.context.session = "current";
+    try app.handleEvent(.{ .key_press = session });
+    try std.testing.expect(app.notice_len == 0);
+    try std.testing.expectEqualStrings("current", app.search_state.event_filter.session.?);
+}
+
+test "preview shows multiline text without raw control characters and deletion needs confirmation" {
+    const allocator = std.testing.allocator;
+    var environ_map: std.process.Environ.Map = .init(allocator);
+    defer environ_map.deinit();
+    var db = try createCatalogTestDb();
+    defer db.deinit();
+    var app: TuiApp = undefined;
+    try app.init(allocator, &db, .{}, std.testing.io, &environ_map);
+    defer app.deinit();
+    try app.handleEvent(.{ .winsize = .{ .cols = 100, .rows = 30, .x_pixel = 0, .y_pixel = 0 } });
+    const down: vaxis.Key = .{ .codepoint = vaxis.Key.down };
+    try app.handleEvent(.{ .key_press = down });
+    try app.handleEvent(.{ .key_press = down });
+    try app.handleEvent(.{ .key_press = .{ .codepoint = vaxis.Key.tab } });
+    try app.draw(app.arena.allocator());
+    try std.testing.expect(screenContains(&app, "Exit code:  1"));
+    try std.testing.expect(screenContains(&app, "second \u{241b}[2Jline"));
+    // Scrolling past the end is clamped, and typing does not edit the query.
+    try app.handleEvent(.{ .key_press = .{ .codepoint = vaxis.Key.page_down } });
+    try app.handleEvent(.{ .key_press = .{ .codepoint = 'x', .text = "x" } });
+    try app.draw(app.arena.allocator());
+    try std.testing.expectEqual(@as(usize, 0), app.preview.?.scroll);
+    try std.testing.expectEqual(@as(usize, 0), app.search_state.query.items.len);
+    try app.handleEvent(.{ .key_press = .{ .codepoint = vaxis.Key.escape } });
+    try std.testing.expect(app.preview == null and !app.should_quit);
+
+    try app.handleEvent(.{ .key_press = .{ .codepoint = vaxis.Key.up } });
+    try app.toggleSelection((try app.selectedEntry()).?);
+    const delete: vaxis.Key = .{ .codepoint = 'd', .mods = .{ .ctrl = true } };
+    try app.handleEvent(.{ .key_press = delete });
+    try app.draw(app.arena.allocator());
+    try std.testing.expect(screenContains(&app, "all 2 of this command"));
+    try app.handleEvent(.{ .key_press = .{ .codepoint = 'n', .text = "n" } });
+    try std.testing.expect(app.preview == null);
+    try std.testing.expectEqual(@as(usize, 3), app.scroll_state.total_count);
+    try app.handleEvent(.{ .key_press = delete });
+    try app.handleEvent(.{ .key_press = .{ .codepoint = 'a', .text = "a" } });
+    try std.testing.expectEqual(@as(usize, 1), app.scroll_state.total_count);
+    try std.testing.expectEqual(@as(usize, 0), app.selected_index);
+    try std.testing.expectEqual(@as(usize, 0), app.selections.items.len);
+    try app.draw(app.arena.allocator());
+    try std.testing.expect(screenContains(&app, "Deleted 2 execution(s)"));
+    try app.handleEvent(.{ .key_press = delete });
+    try app.handleEvent(.{ .key_press = .{ .codepoint = 'e', .text = "e" } });
+    try std.testing.expectEqual(@as(usize, 0), app.scroll_state.total_count);
+    try app.handleEvent(.{ .key_press = delete }); // Nothing left to delete.
+    try std.testing.expect(app.preview == null);
 }

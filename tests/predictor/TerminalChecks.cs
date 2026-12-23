@@ -56,7 +56,7 @@ internal static class TerminalChecks
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("ConPTY checks require Windows.");
         var directory = Path.Combine(Path.GetTempPath(), $"zigstory_terminal_{Guid.NewGuid():N}");
         Directory.CreateDirectory(directory);
-        var saved = new[] { "USERPROFILE", "HOME", "ZIGSTORY_TUI_PROFILE", "ZIGSTORY_TUI_LAUNCH_NS" }
+        var saved = new[] { "USERPROFILE", "HOME", "APPDATA", "ZIGSTORY_TUI_PROFILE", "ZIGSTORY_TUI_LAUNCH_NS" }
             .ToDictionary(key => key, Environment.GetEnvironmentVariable);
         try
         {
@@ -65,6 +65,7 @@ internal static class TerminalChecks
             CheckFirstFrameAndCancel(executable, directory);
             CheckSelectionFile(executable, directory);
             CheckUtf8Report(executable, directory);
+            CheckPromptSearch(executable, directory);
             Console.WriteLine("ConPTY exercises real Windows console I/O; it does not measure Windows Terminal/WezTerm display composition.");
         }
         finally
@@ -142,6 +143,99 @@ internal static class TerminalChecks
         var selected = File.ReadAllText(selection);
         if (selected != command) throw new InvalidOperationException($"Selection file contained '{selected}'.");
         Console.WriteLine("PASS ConPTY Enter writes the selected command to the requested file.");
+    }
+
+    /// <summary>Drives a real shell: PSReadLine, the profile's Ctrl+R handler and the TUI.</summary>
+    private static void CheckPromptSearch(string executable, string directory)
+    {
+        const string command = "echo selected via conpty"; // Recorded by CheckSelectionFile.
+        var scripts = FindProfileScript();
+        var appData = Path.Combine(directory, "appdata");
+        Directory.CreateDirectory(Path.Combine(appData, "zigstory"));
+        File.Copy(executable, Path.Combine(appData, "zigstory", "zigstory.exe"));
+        Environment.SetEnvironmentVariable("APPDATA", appData);
+        var report = Path.Combine(directory, "prompt-frame.json");
+        Environment.SetEnvironmentVariable("ZIGSTORY_TUI_PROFILE", report);
+        var state = Path.Combine(directory, "buffer.txt");
+        var setup = Path.Combine(directory, "setup.ps1");
+        // A copy outside the repository, so the profile does not find development builds of the predictor.
+        var profile = Path.Combine(directory, "scripts", "zsprofile.ps1");
+        Directory.CreateDirectory(Path.GetDirectoryName(profile)!);
+        File.Copy(scripts, profile);
+        // PSReadLine resolves its history path without %APPDATA%, so saving must be off.
+        File.WriteAllText(setup, $$"""
+            Import-Module PSReadLine
+            Set-PSReadLineOption -HistorySaveStyle SaveNothing
+            function Global:Prompt { 'ZSREADY> ' }
+            . '{{profile.Replace("'", "''")}}'
+            Set-PSReadLineKeyHandler -Key 'Ctrl+g' -ScriptBlock {
+                $line = $null; $cursor = 0
+                [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line, [ref]$cursor)
+                [IO.File]::WriteAllText('{{state}}.tmp', "$cursor|$line")
+                [IO.File]::Move('{{state}}.tmp', '{{state}}', $true)
+            }
+            """);
+        var shell = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
+            .Where(entry => entry.Length > 0).Select(entry => Path.Combine(entry, "pwsh.exe")).First(File.Exists);
+        using var console = new PseudoConsoleSession(120, 30);
+        var process = console.LaunchChild(directory, shell, ["-NoLogo", "-NoProfile", "-NoExit", "-File", setup]);
+        var timeout = Stopwatch.StartNew();
+        while (!console.Transcript.Contains("ZSREADY>"))
+        {
+            if (console.HasExited(process) || timeout.Elapsed > TimeSpan.FromSeconds(30))
+                throw new InvalidOperationException($"Shell did not reach its prompt: {console.Transcript}");
+            Thread.Sleep(20);
+        }
+
+        console.Write("lected via");
+        Require(ReadBuffer() == $"10|lected via", "Typed text reaches the prompt");
+        console.Write("\u0012");
+        WaitForFirstFrame(console, process, report);
+        console.Write("\r");
+        var replaced = ReadBuffer();
+        Require(replaced.EndsWith('|' + command, StringComparison.Ordinal), $"Ctrl+R searches the typed text and Enter replaces the line (buffer: {replaced}; screen: {console.Transcript})");
+
+        console.Write("\u001b[D\u001b[D\u001b[D");
+        var before = ReadBuffer();
+        Require(before == $"{command.Length - 3}|{command}", "Cursor moved inside the line");
+        File.Delete(report);
+        console.Write("\u0012");
+        WaitForFirstFrame(console, process, report);
+        console.Write("\u0003");
+        Require(ReadBuffer() == before, "Cancelling keeps the typed text and cursor");
+        Console.WriteLine("PASS ConPTY Ctrl+R at a real prompt starts from the typed text, replaces it on Enter and keeps it on cancel.");
+
+        string ReadBuffer()
+        {
+            File.Delete(state);
+            var elapsed = Stopwatch.StartNew();
+            while (elapsed.Elapsed < TimeSpan.FromSeconds(15))
+            {
+                // Repeated because a closing TUI may still consume the first key.
+                console.Write("\u0007");
+                for (var i = 0; i < 25; i++)
+                {
+                    if (File.Exists(state)) return File.ReadAllText(state);
+                    Thread.Sleep(20);
+                }
+            }
+            throw new TimeoutException($"Prompt did not respond: {console.Transcript}");
+        }
+
+        static void Require(bool success, string message)
+        {
+            if (!success) throw new InvalidOperationException($"Failed: {message}");
+        }
+    }
+
+    private static string FindProfileScript()
+    {
+        for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
+        {
+            var script = Path.Combine(directory.FullName, "scripts", "zsprofile.ps1");
+            if (File.Exists(script)) return script;
+        }
+        throw new FileNotFoundException("scripts/zsprofile.ps1 was not found above the test host.");
     }
 
     private static void CheckUtf8Report(string executable, string directory)

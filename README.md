@@ -21,6 +21,7 @@
 
 - **Ghost text suggestions** as you type (powered by custom C# `ICommandPredictor`)
 - **LRU caching** invalidated after committed events, scores or schema changes
+- **Directory-aware ranking** - prefers commands used here, then in this repository
 - **Cancellable SQLite queries** avoid finishing obsolete predictions
 - **Adaptive prefix queries** favor text indexes for selective prefixes and ranking for broad prefixes
 - **Exponentially decayed frecency** with a 30-day half-life and time-invariant score keys
@@ -32,8 +33,12 @@
 - **Built-in TUI** with trigram-indexed substring search and a final literal LIKE check
 - **Virtual scrolling** handles massive histories efficiently
 - **Multi-select** commands for piped execution (up to 5 commands)
+- **Full-command preview** with exact time, directory, exit code, duration, host and session
+- **Filters** by directory, repository, success/failure, time, session and host
+- **Permanent deletion** of one execution or every execution of a command
 - **Keyboard navigation** (↑/↓ or Ctrl+P/Ctrl+N, Ctrl+K/J for page navigation)
 - **fzf integration** for users who prefer external tools
+- **Starts from what you typed** - Ctrl+R uses the current command line as its query
 - **Prompt insertion** - Ctrl+R/Ctrl+F insert the selection without touching the clipboard
 - **Search highlighting** - matched terms highlighted in results
 
@@ -375,6 +380,10 @@ Launch the interactive TUI search interface.
   printing and copying it. The file is left empty when the search is cancelled.
   The Ctrl+R and Ctrl+F integrations use a private temporary file this way, so the
   clipboard and its history are never touched.
+- `--query-file <PATH>` - Start with the text in this file as the query (at most
+  4 KiB). Ctrl+R passes the current command line this way rather than as a visible
+  process argument.
+- `--session <ID>` - The session that the Ctrl+E filter restricts results to.
 
 **Keybindings:**
 
@@ -388,12 +397,47 @@ Launch the interactive TUI search interface.
 | **F2** | **Toggle predictive IntelliSense on/off** (Ghost text/ListView) |
 | **Right Arrow** | Accept current prediction suggestion |
 | **Ctrl+F** (in terminal) | Open fzf search (requires fzf) |
-| **Ctrl+R** | Open Interactive TUI search |
-| **Ctrl+F** (in TUI) | Toggle global/current-directory filtering |
+| **Ctrl+R** | Open Interactive TUI search, starting from the current command line |
+| **Tab** (in TUI) | Preview the full command and its details; Tab or Esc closes it |
+| **Ctrl+F** (in TUI) | Cycle global / current directory / repository |
+| **Ctrl+S** (in TUI) | Cycle any / succeeded / failed |
+| **Ctrl+T** (in TUI) | Cycle any time / last 24 hours / 7 days / 30 days |
+| **Ctrl+E** (in TUI) | Only this shell session (when opened with Ctrl+R or `zs`) |
+| **Ctrl+O** (in TUI) | Only this host |
+| **Ctrl+D** (in TUI) | Delete permanently: `e` this execution, `a` all of this command |
 | **↑/↓** or **Ctrl+P/Ctrl+N** (in TUI)| Navigate search results |
-| **Enter** (in TUI) | Accept selection (Ctrl+R inserts it at the prompt) |
+| **Enter** (in TUI) | Accept selection (Ctrl+R replaces the command line with it) |
 | **Ctrl+C** (in TUI) | Close search without selection |
 | **Esc** (in TUI) | Clear query; close when the query is empty |
+
+Closing the Ctrl+R search without a selection leaves the command line and cursor as
+they were. Filters combine, and search results show each command's latest execution
+that passes them. A repository is the closest directory at or above the current one
+that contains `.git`, with everything below it. Commands with an unknown exit code
+count as neither succeeded nor failed.
+
+#### `zigstory delete`
+
+Permanently delete executions, for example a command that contained a secret.
+
+```powershell
+zigstory list 10                      # Shows execution IDs
+zigstory delete --id 1234             # Dry run: shows what would be deleted
+zigstory delete --id 1234 --yes       # Deletes that execution
+zigstory delete --id 1234 --all --yes # Deletes every execution of the same command
+```
+
+There is no undo. Counts, predictions and the search index are updated in the same
+transaction, and freed database content is overwritten. Copies outside the database
+are **not** removed: PSReadLine's history file (from which `zigstory import` can add
+the command again), failed recordings in `.zigstory\pending`, and upgrade backups.
+
+### Directory-aware predictions
+
+Suggestions prefer commands used in the current directory, then elsewhere in the
+same repository, then everything else; each group keeps its usual order. To rank
+only by overall use, set `$env:ZIGSTORY_PREDICTION_SCOPE = 'Global'` in your profile.
+This needs both the updated `zsprofile.ps1` and the updated predictor.
 
 #### `zigstory fzf`
 

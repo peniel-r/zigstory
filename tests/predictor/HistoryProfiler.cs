@@ -42,12 +42,19 @@ internal static class HistoryProfiler
             var phaseSummaries = phaseSamples[0].Keys.ToDictionary(key => key,
                 key => Summary(phaseSamples.Select(sample => sample[key]).ToList()));
             long rows;
+            string busiestDirectory;
             var prefixes = new List<string>();
             using (var connection = Open(snapshot, SqliteOpenMode.ReadOnly))
             {
                 using var count = connection.CreateCommand();
                 count.CommandText = "SELECT COUNT(*) FROM history_events";
                 rows = (long)count.ExecuteScalar()!;
+                using var busiest = connection.CreateCommand();
+                busiest.CommandText = """
+                    SELECT cwd FROM directories WHERE id=
+                      (SELECT directory_id FROM command_locations GROUP BY directory_id ORDER BY COUNT(*) DESC LIMIT 1)
+                    """;
+                busiestDirectory = (string)busiest.ExecuteScalar()!;
                 using var sample = connection.CreateCommand();
                 sample.CommandText = """
                     SELECT substr(cmd,1,8) FROM commands
@@ -63,6 +70,7 @@ internal static class HistoryProfiler
             var warmedTimes = new List<double>();
             var warmupTimes = new List<double>();
             var cachedTimes = new List<double>();
+            var contextTimes = new List<double>();
             foreach (var prefix in prefixes)
             {
                 var context = PredictionContext.Create(prefix);
@@ -82,6 +90,15 @@ internal static class HistoryProfiler
                     var elapsed = Stopwatch.StartNew();
                     warmed.GetSuggestion(client, context, CancellationToken.None);
                     warmedTimes.Add(elapsed.Elapsed.TotalMilliseconds);
+                }
+                for (var i = 0; i < 3; i++)
+                {
+                    using var contextual = new ZigstoryPredictor(snapshot);
+                    contextual.SetWorkingDirectory(busiestDirectory);
+                    contextual.WarmUpAsync().GetAwaiter().GetResult();
+                    var elapsed = Stopwatch.StartNew();
+                    contextual.GetSuggestion(client, context, CancellationToken.None);
+                    contextTimes.Add(elapsed.Elapsed.TotalMilliseconds);
                 }
                 using var cached = new ZigstoryPredictor(snapshot);
                 cached.GetSuggestion(client, context, CancellationToken.None);
@@ -110,6 +127,7 @@ internal static class HistoryProfiler
                 prediction_connection_cold = Summary(coldTimes),
                 prediction_connection_warmup = Summary(warmupTimes),
                 prediction_after_connection_warmup = Summary(warmedTimes),
+                prediction_with_directory_context = Summary(contextTimes),
                 prediction_cached = Summary(cachedTimes),
                 tui_data_path = tuiJson.RootElement,
                 tui_process_sampled_peak_working_set_bytes = tui.PeakWorkingSet,

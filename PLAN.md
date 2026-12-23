@@ -587,3 +587,16 @@ current branch changes on November 6. No merge was requested.
   (`-LegacyZig`) in `tests\schema_upgrade_regressions.ps1`.
 - [x] Point functional test T20 at schema-3 tables; it was previously skipped
   wherever `sqlite3` was not on PATH.
+
+## Search, deletion and prediction features (December 23, 2026)
+
+- [x] Start Ctrl+R from the current command line; Enter replaces the line and
+  cancelling keeps its text and cursor.
+- [x] Discard encoded key events left when the TUI closes. They could otherwise be
+  typed into the prompt, or clear it.
+- [x] Full-command preview (Tab), with control and bidirectional characters shown
+  as symbols and long commands bounded to 65,536 characters.
+- [x] Permanent deletion in the TUI (Ctrl+D) and CLI (`zigstory delete`, a dry run
+  unless `--yes`), repairing only the affected summaries in one transaction.
+- [x] Repository, status, time, session and host filters.
+- [x] Prefer the current directory and repository in predictions.

@@ -1,6 +1,6 @@
 # Future Improvements & Roadmap
 
-> **Status**: Proposed ideas, not an approved implementation backlog | **Last Updated**: November 6, 2026
+> **Status**: Proposed ideas, not an approved implementation backlog | **Last Updated**: December 23, 2026
 
 This document outlines potential future features, integrations, and architectural improvements for **zigstory**.
 
@@ -24,20 +24,11 @@ below are proposals, not authorization to implement or promises of delivery date
   selection still copies; fzf preserves multiline commands with NUL record framing.
 - Predictor packaging, read-only warm-up, cache invalidation and schema checks,
   Unicode handling, Windows input-loop shutdown and safe upgrades are implemented.
+- Ctrl+R starts from the current command line; the TUI has full-command previews,
+  permanent deletion, and directory, repository, session, host, status and
+  recent-time filters. `zigstory delete` does the same from the command line.
+- Predictions prefer the current directory, then its repository, then global history.
 - Windows x64 release bundles and local correctness/performance gates exist.
-
-## Recommended next sequence
-
-| Order | Proposed feature | Benefit | Rough effort |
-| --- | --- | --- | --- |
-| 1 | Ctrl+R initialized from the current command line | Search using what is already typed | Small |
-| 2 | Full-command preview | Inspect multiline commands and execution metadata | Medium |
-| 3 | Safe history deletion | Remove mistakes or sensitive entries consistently | Medium |
-| 4 | Richer filters | Search by session, host, repository, status or date range | Medium |
-| 5 | Context-aware predictions | Prefer commands relevant to the current project | Medium |
-
-Sort options and multi-word search are useful adjacent TUI improvements. The
-normalized catalog makes these features easier, but they are not implemented yet.
 
 ---
 
@@ -95,12 +86,11 @@ Ensure data hygiene and security for sensitive command history.
 - Opt out of recording an individual command by prefixing it with a space.
 - Preserve existing PSReadLine filtering decisions and make this behavior opt-in.
 
-### Safe Deletion and Duplicate Cleanup
-- Add deletion by execution ID or exact command, with confirmation/dry-run and
-  backup or undo policy. Keep event IDs stable for unaffected entries.
-- Update counts, decay keys, latest links, directory locations and FTS atomically.
+### Duplicate Cleanup
 - Offer **explicit** cleanup of duplicates created by old imports. Identical command
   text alone is not proof that two executions are duplicates; never prune silently.
+- Deletion has no undo and does not reach PSReadLine's own history file, pending
+  payloads or upgrade backups; helping to clean those is separate work.
 
 ### At-Rest Encryption
 - **Goal**: Protect history database if file is exfiltrated.
@@ -118,12 +108,6 @@ Ensure data hygiene and security for sensitive command history.
 Current suggestions come from local history and exponential frecency, not an LLM.
 The following prediction policies and AI integrations remain optional ideas.
 
-### Directory/Repository-Aware Predictions
-- Prefer current-directory or repository history, with a configurable global fallback.
-- Cache keys/invalidation must include context, not just the input prefix.
-- Define repository boundaries and path/case semantics; do not accidentally match
-  unrelated directories with a naive string prefix.
-
 ### Failure-Aware Suggestions
 - Optionally suppress or down-rank known typos and consistently failing commands.
 - Distinguish known failures from unknown legacy/imported status; absence of a
@@ -131,7 +115,8 @@ The following prediction policies and AI integrations remain optional ideas.
 - Schema 3 has success counts; failure policy is **not** currently applied.
 
 ### Configurable Ranking
-- Expose supported tuning for the half-life, context and suggestion limits.
+- Expose supported tuning for the half-life and suggestion limits. Directory context
+  can only be turned off (`ZIGSTORY_PREDICTION_SCOPE=Global`).
 - A half-life change requires an atomic score-key rebuild and matching policy
   metadata. Changing only a configuration value would mix incompatible score units.
 
@@ -179,21 +164,9 @@ The following prediction policies and AI integrations remain optional ideas.
 
 ## 5. TUI Power Features
 
-### Search the Current Command Line
-- Capture the PSReadLine buffer when Ctrl+R is pressed and supply it as the initial query.
-- Define whether selection replaces the full line or a selected range; cancellation
-  must preserve the existing line and cursor position.
-- A search-query CLI option and hook changes are still needed.
-
-### Full-Command Preview
-- Show full multiline text, directory, exact timestamp, duration, exit status,
-  execution count and session/host information without executing anything.
-- Keep memory bounded and sanitize terminal control sequences in display output.
-
-### Richer Filters
-- Add session, hostname, success/failure and date-range filters using recorded metadata.
-- Repository and recursive-directory filters require explicit boundary semantics.
-- Preserve accurate counts, latest matching execution, paging and selections.
+### Custom Filter Values
+- Filters cover this session, this host and the last 24 hours, 7 days or 30 days.
+  Choosing other sessions, hosts or explicit date ranges needs an input syntax.
 
 ### Sort Options and Multi-Word Search
 - Toggle recent, frecency and frequency ordering with deterministic ties.
@@ -208,7 +181,7 @@ The following prediction policies and AI integrations remain optional ideas.
   - Hotkey (e.g., `Ctrl+S`) to "Save as Script".
   - Generate a `.ps1` script/function for review and explicit saving/export.
 - Multi-select exists, but currently joins selections with a pipe. Offer newline
-  or `;` joins, order editing and feedback when the five-selection limit is reached.
+  or `;` joins and order editing.
 - Never auto-execute generated scripts or change command order without confirmation.
 
 ### "tldr" Preview Integration
@@ -285,13 +258,13 @@ alternative if measurements justify it, not a prerequisite for the first version
 
 - `zigstory perf --cwd <path> --format json` is supported.
 - `stats` and `list` currently produce text, not JSON.
-- `predict`, `suggest`, `doctor`, `export` and `delete` are proposed commands, not
+- `predict`, `suggest`, `doctor` and `export` are proposed commands, not
   available APIs. Any future options/output schema must be implemented and tested
   before documentation presents them as working examples.
 - `[custom.zigstory]` names a possible Starship custom module. No native
   `[zigstory]` configuration section is supplied by this project.
-- Directory filtering currently exists in the TUI; that does not establish
-  repository/session filters or the previously sketched `stats` flags.
+- Directory, repository and session filters exist only in the TUI; that does not
+  establish the previously sketched `stats` flags.
 
 ### Proposed milestones
 

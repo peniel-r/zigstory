@@ -628,6 +628,28 @@ Assert-ExitCode       "T19-B: stats after recalc exits 0" $r2.ExitCode 0
 Assert-OutputContains "T19-C: stats still shows overview" $r2.Output "OVERVIEW"
 
 # ─────────────────────────────────────────────────────────────────────────────
+Write-Head "T21 — delete"
+# ─────────────────────────────────────────────────────────────────────────────
+1..3 | ForEach-Object { $null = Invoke-Zs @("add", "--cmd", "echo delete-me", "--cwd", "C:\delete") }
+$listed = (Invoke-Zs @("list", "1")).Output
+Assert-OutputContains "T21-A: list shows execution IDs" $listed "ID: \d+"
+$id = [regex]::Match($listed, "ID: (\d+)").Groups[1].Value
+$r = Invoke-Zs @("delete", "--id", $id, "--all")
+Assert-ExitCode       "T21-B: dry run exits 0" $r.ExitCode 0
+Assert-OutputContains "T21-C: dry run reports what would be deleted" $r.Output "would delete 3 of 3"
+Assert-OutputContains "T21-D: dry run deletes nothing" (Invoke-Zs @("list", "1")).Output "ID: $id\b"
+$r = Invoke-Zs @("delete", "--id", $id, "--yes")
+Assert-OutputContains "T21-E: confirmed delete removes one execution" $r.Output "Deleted 1 execution"
+$r = Invoke-Zs @("delete", "--id", $id, "--yes")
+Assert-ExitCode       "T21-F: deleting a missing execution fails" $r.ExitCode 1
+$r = Invoke-Zs @("delete", "--id", "$([long]$id - 1)", "--all", "--yes")
+Assert-OutputContains "T21-G: --all removes the remaining executions" $r.Output "Deleted 2 execution"
+$left = (Invoke-Zs @("list", "100")).Output -match "delete-me"
+Assert-ExitCode       "T21-H: deleted command no longer appears" ([int]$left) 0
+$r = Invoke-Zs @("delete", "--yes")
+Assert-ExitCode       "T21-I: delete without an ID fails" ([int]($r.ExitCode -ne 0)) 1
+
+# ─────────────────────────────────────────────────────────────────────────────
 Write-Head "T20 — sqlite3 DB introspection (optional)"
 # ─────────────────────────────────────────────────────────────────────────────
 $sqlite3 = Get-Command sqlite3 -ErrorAction SilentlyContinue

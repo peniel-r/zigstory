@@ -5,6 +5,8 @@ const vaxis = @import("vaxis");
 const add = @import("cli/add.zig");
 const import_history = @import("cli/import.zig");
 const consume = @import("cli/consume.zig");
+const delete_history = @import("cli/delete.zig");
+const repository = @import("repository.zig");
 const list_history = @import("cli/list.zig");
 const fzf_search = @import("cli/fzf.zig");
 const tui = @import("tui/main.zig");
@@ -95,8 +97,19 @@ fn run(init: std.process.Init, metrics: ?*timing.Metrics) !void {
             };
             defer allocator.free(cwd);
 
+            const initial_query = if (params.query_file) |path| selection.readQuery(init.io, path, allocator) catch |err| {
+                std.log.err("Error reading initial query: {}", .{err});
+                return err;
+            } else null;
+
             // Launch TUI search interface
-            const result = tui.search(allocator, &db, cwd, init.io, init.environ_map, metrics) catch |err| {
+            const result = tui.search(allocator, &db, .{
+                .current_dir = cwd,
+                .repository = repository.findRoot(init.io, cwd),
+                .session = params.session,
+                .hostname = try add.getHostname(allocator),
+                .initial_query = initial_query,
+            }, init.io, init.environ_map, metrics) catch |err| {
                 std.log.err("Error launching TUI: {}", .{err});
                 std.process.exit(1);
             };
@@ -208,6 +221,14 @@ fn run(init: std.process.Init, metrics: ?*timing.Metrics) !void {
                 .verbose = true,
             }, allocator, init.io) catch |err| {
                 std.log.err("Error recalculating ranks: {}", .{err});
+                std.process.exit(1);
+            };
+        },
+        .delete => |params| {
+            var db = try openDatabase(init, allocator);
+            defer db.deinit();
+            delete_history.run(&db, params, allocator, init.io) catch |err| {
+                std.log.err("Error deleting history: {}", .{err});
                 std.process.exit(1);
             };
         },

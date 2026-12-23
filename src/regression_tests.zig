@@ -187,15 +187,48 @@ test "interactive commands accept an output file and reject unknown options" {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     var with_output = TestArgs{ .args = &.{ "--output", "C:\\Users\\A User\\out file.tmp" } };
-    try std.testing.expectEqualStrings("C:\\Users\\A User\\out file.tmp", (try zigstory.cli.parseSelection(arena.allocator(), &with_output)).output.?);
+    try std.testing.expectEqualStrings("C:\\Users\\A User\\out file.tmp", (try zigstory.cli.parseSelection(arena.allocator(), &with_output, true)).output.?);
     var short = TestArgs{ .args = &.{ "-o", "out.tmp" } };
-    try std.testing.expectEqualStrings("out.tmp", (try zigstory.cli.parseSelection(arena.allocator(), &short)).output.?);
+    try std.testing.expectEqualStrings("out.tmp", (try zigstory.cli.parseSelection(arena.allocator(), &short, true)).output.?);
     var none = TestArgs{ .args = &.{} };
-    try std.testing.expect((try zigstory.cli.parseSelection(arena.allocator(), &none)).output == null);
+    try std.testing.expect((try zigstory.cli.parseSelection(arena.allocator(), &none, true)).output == null);
     var missing = TestArgs{ .args = &.{"--output"} };
-    try std.testing.expectError(error.MissingArgValue, zigstory.cli.parseSelection(arena.allocator(), &missing));
+    try std.testing.expectError(error.MissingArgValue, zigstory.cli.parseSelection(arena.allocator(), &missing, true));
     var unknown = TestArgs{ .args = &.{"--clipboard"} };
-    try std.testing.expectError(error.UnknownSelectionOption, zigstory.cli.parseSelection(arena.allocator(), &unknown));
+    try std.testing.expectError(error.UnknownSelectionOption, zigstory.cli.parseSelection(arena.allocator(), &unknown, true));
+    var query = TestArgs{ .args = &.{ "--query-file", "query.tmp", "-o", "out.tmp" } };
+    try std.testing.expectEqualStrings("query.tmp", (try zigstory.cli.parseSelection(arena.allocator(), &query, true)).query_file.?);
+    var fzf_query = TestArgs{ .args = &.{ "--query-file", "query.tmp" } };
+    try std.testing.expectError(error.UnknownSelectionOption, zigstory.cli.parseSelection(arena.allocator(), &fzf_query, false));
+}
+
+test "initial query files keep exact text and ignore unusable input" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "query.tmp", .data = "" });
+    const path = try tmp.dir.realPathFileAlloc(io, "query.tmp", allocator);
+    defer allocator.free(path);
+    const query = "git commit \"\u{e9}\nline\" ";
+    try tmp.dir.writeFile(io, .{ .sub_path = "query.tmp", .data = query });
+    const read = (try selection.readQuery(io, path, allocator)).?;
+    defer allocator.free(read);
+    try std.testing.expectEqualStrings(query, read);
+    const oversized: [5000]u8 = @splat('q');
+    for ([_][]const u8{ "", " \r\n", "\xff", &oversized }) |unusable| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "query.tmp", .data = unusable });
+        try std.testing.expect(try selection.readQuery(io, path, allocator) == null);
+    }
+}
+
+test "delete options require an ID and stay a dry run unless confirmed" {
+    var preview = TestArgs{ .args = &.{ "--id", "42" } };
+    try std.testing.expectEqual(zigstory.cli.DeleteParams{ .id = 42 }, try zigstory.cli.parseDelete(&preview));
+    var all = TestArgs{ .args = &.{ "--all", "--yes", "--id", "7" } };
+    try std.testing.expectEqual(zigstory.cli.DeleteParams{ .id = 7, .all = true, .confirmed = true }, try zigstory.cli.parseDelete(&all));
+    var missing = TestArgs{ .args = &.{"--yes"} };
+    try std.testing.expectError(error.MissingRequiredArgs, zigstory.cli.parseDelete(&missing));
+    var unknown = TestArgs{ .args = &.{ "--id", "1", "--force" } };
+    try std.testing.expectError(error.UnknownDeleteOption, zigstory.cli.parseDelete(&unknown));
 }
 
 test "selection files hold the exact command and are emptied on cancel" {

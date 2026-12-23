@@ -37,6 +37,8 @@ pub const SearchState = struct {
     results_offset: usize = 0,
     total_count: usize = 0,
     filter_state: directory_filter.DirectoryFilterState = .{},
+    /// Session, host, status and time filters; directory scope is in filter_state
+    event_filter: catalog.EventFilter = .{},
     cache_db: ?*sqlite.Db = null,
     cache_table: ?[:0]u8 = null,
     cache_valid: bool = false,
@@ -69,6 +71,53 @@ pub const SearchState = struct {
         self.cache_valid = false;
     }
 
+    /// Null when the query can use the catalog-only paths.
+    fn activeEventFilter(self: *const SearchState) ?catalog.EventFilter {
+        var filter = self.event_filter;
+        if (self.filter_state.isActive()) filter.directory = self.filter_state.current_dir;
+        if (self.filter_state.mode == .repository) filter.repository = self.filter_state.repository;
+        return if (filter.needsEvents()) filter else null;
+    }
+
+    fn browseFiltered(self: *SearchState, db: *sqlite.Db, filter: catalog.EventFilter, limit: usize, offset: usize, recount: bool) !void {
+        if (recount) {
+            var count_stmt = try db.prepareDynamic("SELECT COUNT(*) FROM history_events e WHERE " ++ catalog.event_filter_sql);
+            defer count_stmt.deinit();
+            var counts = try count_stmt.iterator(i64, filter.values());
+            self.total_count = @intCast((try counts.next(.{})).?);
+        }
+        var stmt = try db.prepareDynamic("SELECT e.id,c.cmd,d.cwd,e.exit_code,e.duration_ms,e.timestamp FROM history_events e " ++
+            "CROSS JOIN commands c ON c.id=e.command_id CROSS JOIN directories d ON d.id=e.directory_id WHERE " ++
+            catalog.event_filter_sql ++ " ORDER BY e.timestamp DESC,e.id DESC LIMIT ?7 OFFSET ?8");
+        defer stmt.deinit();
+        var rows = try stmt.iterator(scrolling.HistoryEntry, filter.values() ++ .{ @as(i64, @intCast(limit)), @as(i64, @intCast(offset)) });
+        const allocator = self.results_arena.allocator();
+        var results: std.ArrayListUnmanaged(scrolling.HistoryEntry) = .empty;
+        while (try rows.nextAlloc(allocator, .{})) |row| try results.append(allocator, row);
+        self.results = try results.toOwnedSlice(allocator);
+        self.results_offset = offset;
+    }
+
+    /// Materializes the latest execution of each matching command that passes the filter.
+    fn insertFiltered(self: *SearchState, db: *sqlite.Db, filter: catalog.EventFilter) !void {
+        const scratch = self.results_arena.allocator();
+        const selection = try catalog.selectionSql(self.query.items, null, scratch);
+        const sql = try std.fmt.allocPrintSentinel(scratch, "INSERT INTO temp.{s}(history_id) " ++
+            "SELECT zigstory_latest_id(e.id,e.timestamp) AS latest_id FROM commands c {s} JOIN history_events e ON e.command_id=c.id " ++
+            "WHERE c.cmd LIKE ?7 ESCAPE '\\' {s} AND {s} GROUP BY e.command_id ORDER BY MAX(e.timestamp) DESC,latest_id DESC", .{
+            self.cache_table.?,
+            if (selection.use_fts) "JOIN commands_fts f ON f.rowid=c.id" else "",
+            if (selection.use_fts) "AND commands_fts MATCH ?8" else "",
+            catalog.event_filter_sql,
+        }, 0);
+        var insert = try db.prepareDynamic(sql);
+        defer insert.deinit();
+        if (selection.use_fts)
+            try insert.exec(.{}, filter.values() ++ .{ @as([]const u8, selection.pattern), @as([]const u8, selection.phrase) })
+        else
+            try insert.exec(.{}, filter.values() ++ .{@as([]const u8, selection.pattern)});
+    }
+
     pub fn loadPage(self: *SearchState, db: *sqlite.Db, limit: usize, offset: usize, recount: bool) !void {
         self.results = &.{};
         _ = self.results_arena.reset(.retain_capacity);
@@ -84,8 +133,11 @@ pub const SearchState = struct {
         if (mode != self.catalog_mode) self.cache_valid = false;
         self.catalog_mode = mode;
 
+        const event_filter = self.activeEventFilter();
+        if (event_filter != null and !mode) return error.FilterRequiresCatalog;
         if (self.query.items.len == 0) {
             self.dropCache(self.results_arena.child_allocator);
+            if (event_filter) |filter| return self.browseFiltered(db, filter, limit, offset, recount);
             if (self.filter_state.isActive()) {
                 try self.fetch(db, " WHERE cwd = ?", .{self.filter_state.current_dir.?}, limit, offset, recount);
             } else {
@@ -182,7 +234,9 @@ pub const SearchState = struct {
             try db.execDynamic(delete_sql, .{}, .{});
             // Materialize only IDs once, not command strings on every page. The
             // integer primary key supports indexed absolute paging without OFFSET.
-            if (self.catalog_mode) {
+            if (self.activeEventFilter()) |filter| {
+                try self.insertFiltered(db, filter);
+            } else if (self.catalog_mode) {
                 const selection = try catalog.selectionSql(self.query.items, if (self.filter_state.isActive()) self.filter_state.current_dir else null, self.results_arena.allocator());
                 const sql = try std.fmt.allocPrintSentinel(allocator, "INSERT INTO temp.{s}(history_id) {s}", .{ self.cache_table.?, selection.sql }, 0);
                 defer allocator.free(sql);

@@ -10,6 +10,7 @@ pub const Action = union(enum) {
     recalc_rank: void,
     maintenance: void,
     perf: PerfParams,
+    delete: DeleteParams,
     help: void,
 };
 
@@ -24,6 +25,18 @@ pub const AddParams = struct {
 pub const SelectionParams = struct {
     /// Shell integrations receive the selection in this file instead of the clipboard.
     output: ?[]const u8 = null,
+    /// `search` starts from the text in this file. A file keeps half-typed command
+    /// lines, which may hold secrets, out of process listings and quoting rules.
+    query_file: ?[]const u8 = null,
+    /// `search` can restrict results to this recording session.
+    session: ?[]const u8 = null,
+};
+
+pub const DeleteParams = struct {
+    id: i64,
+    /// Every execution of the same exact command, not only this one.
+    all: bool = false,
+    confirmed: bool = false,
 };
 
 pub const ListParams = struct {
@@ -55,7 +68,7 @@ pub fn parse(allocator: std.mem.Allocator, process_args: std.process.Args) !Acti
     if (std.mem.eql(u8, command, "add")) {
         return parseAdd(allocator, &iter);
     } else if (std.mem.eql(u8, command, "search")) {
-        return .{ .search = try parseSelection(allocator, &iter) };
+        return .{ .search = try parseSelection(allocator, &iter, true) };
     } else if (std.mem.eql(u8, command, "import")) {
         return parseImport(allocator, &iter);
     } else if (std.mem.eql(u8, command, "stats")) {
@@ -63,11 +76,13 @@ pub fn parse(allocator: std.mem.Allocator, process_args: std.process.Args) !Acti
     } else if (std.mem.eql(u8, command, "list")) {
         return parseList(allocator, &iter);
     } else if (std.mem.eql(u8, command, "fzf")) {
-        return .{ .fzf = try parseSelection(allocator, &iter) };
+        return .{ .fzf = try parseSelection(allocator, &iter, false) };
     } else if (std.mem.eql(u8, command, "recalc-rank")) {
         return .recalc_rank;
     } else if (std.mem.eql(u8, command, "maintenance")) {
         return .maintenance;
+    } else if (std.mem.eql(u8, command, "delete")) {
+        return .{ .delete = try parseDelete(&iter) };
     } else if (std.mem.eql(u8, command, "perf")) {
         return parsePerf(allocator, &iter);
     } else if (std.mem.eql(u8, command, "-h") or std.mem.eql(u8, command, "--help")) {
@@ -112,15 +127,37 @@ fn parseAdd(allocator: std.mem.Allocator, iter: *std.process.Args.Iterator) !Act
 }
 
 /// Parse `search`/`fzf` options from any iterator whose `next()` returns argument slices.
-pub fn parseSelection(allocator: std.mem.Allocator, iter: anytype) !SelectionParams {
+pub fn parseSelection(allocator: std.mem.Allocator, iter: anytype, is_search: bool) !SelectionParams {
     var params: SelectionParams = .{};
     while (iter.next()) |arg| {
         if (std.mem.eql(u8, arg, "--output") or std.mem.eql(u8, arg, "-o")) {
             params.output = try allocator.dupe(u8, iter.next() orelse return error.MissingArgValue);
+        } else if (is_search and std.mem.eql(u8, arg, "--query-file")) {
+            params.query_file = try allocator.dupe(u8, iter.next() orelse return error.MissingArgValue);
+        } else if (is_search and std.mem.eql(u8, arg, "--session")) {
+            params.session = try allocator.dupe(u8, iter.next() orelse return error.MissingArgValue);
         } else {
             return error.UnknownSelectionOption;
         }
     }
+    return params;
+}
+
+pub fn parseDelete(iter: anytype) !DeleteParams {
+    var id: ?i64 = null;
+    var params: DeleteParams = .{ .id = undefined };
+    while (iter.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--id")) {
+            id = try std.fmt.parseInt(i64, iter.next() orelse return error.MissingArgValue, 10);
+        } else if (std.mem.eql(u8, arg, "--all")) {
+            params.all = true;
+        } else if (std.mem.eql(u8, arg, "--yes")) {
+            params.confirmed = true;
+        } else {
+            return error.UnknownDeleteOption;
+        }
+    }
+    params.id = id orelse return error.MissingRequiredArgs;
     return params;
 }
 
